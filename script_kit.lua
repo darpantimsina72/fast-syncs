@@ -157,7 +157,12 @@ function M.script_box(ctx, id, text, view, min_lines)
   end
   local width = avail - 2 * pad - sb - 12
   local c = M.ed_cache[id]
-  if not (c and c.src == text and c.view == view and c.w == width) then
+  -- c.edited: the box was typed in. Its lines were wrapped while typing and
+  -- can be ragged (a break typed mid-paragraph leaves one- or two-word
+  -- lines behind it), so the whole text is re-wrapped once the editor
+  -- clicks out.
+  if not (c and c.src == text and c.view == view and c.w == width
+          and not c.edited) then
     if not (c and c.active) then
       local shown = (view == "plain") and M.tags_strip(text) or text
       c = { src = text, view = view, w = width,
@@ -217,14 +222,47 @@ function M.script_box(ctx, id, text, view, min_lines)
     M.joined_overlay(ctx, cb, c, rv and txt or c.disp, x0, y0, pad, pady, lh, avail)
   end
   if rv then
+    local before = c.disp
     c.disp = txt
-    -- Wrap WHILE typing: the line being typed past the edge gets a soft
-    -- break after its last fitting space, inserted by the callback on the
+    c.edited = true
+    -- A break the editor typed right after a space ("word. |next" + Enter)
+    -- looks exactly like a soft break ("word. \nnext") and used to be thrown
+    -- away when the text was stored. Drop that space: in the stored text
+    -- now, in the box on the next frame (callback "del").
+    local store = txt
+    local sp, spn = M.enter_after_space(before, txt)
+    if sp then store = txt:sub(1, sp) .. txt:sub(sp + spn + 1) end
+    -- Wrap WHILE typing, one fix per frame, applied by the callback on the
     -- next frame (the box owns its text while it has focus, so it cannot
     -- simply be replaced). Words are never split.
-    local at = cb and M.next_break(ctx, txt, width)
-    if at then reaper.ImGui_Function_SetValue(cb, "want", at) end
-    local flat = M.soft_unwrap(txt)
+    --   * the line being typed past the edge gets a soft break after its
+    --     last fitting space;
+    --   * a soft-wrapped line that now has room takes the next word back
+    --     (its soft break is deleted), so a break typed mid-paragraph
+    --     re-flows the lines after it instead of leaving single words.
+    if cb then
+      local can_del = M._cb_del[ctx]
+      if sp then
+        if can_del then
+          reaper.ImGui_Function_SetValue(cb, "delc", 32)
+          reaper.ImGui_Function_SetValue(cb, "deln", spn)
+          reaper.ImGui_Function_SetValue(cb, "del", sp)
+        end
+      else
+        local at = M.next_break(ctx, txt, width)
+        if at then
+          reaper.ImGui_Function_SetValue(cb, "want", at)
+        elseif can_del then
+          local j = M.next_join(ctx, txt, width)
+          if j then
+            reaper.ImGui_Function_SetValue(cb, "delc", 10)
+            reaper.ImGui_Function_SetValue(cb, "deln", 1)
+            reaper.ImGui_Function_SetValue(cb, "del", j)
+          end
+        end
+      end
+    end
+    local flat = M.soft_unwrap(store)
     local new = (view == "plain") and M.tags_merge(text, flat) or flat
     c.src = new
     return true, new
@@ -289,7 +327,7 @@ function M.picture(ctx, c, w, h, lh, pad, pady)
   local dc = reaper.JS_LICE_GetDC(bmp)
   local px = math.floor(((reaper.ImGui_GetFontSize and reaper.ImGui_GetFontSize(ctx)) or 17) * scale + 0.5)
   reaper.JS_GDI_SelectObject(dc, M._gdi_font(M.joined_font, px))
-  reaper.JS_GDI_SetTextColor(dc, 0xE6E6E6)   -- grey: same in RGB and BGR
+  reaper.JS_GDI_SetTextColor(dc, 0xFFFFFF)   -- white: same in RGB and BGR
   if reaper.JS_GDI_SetTextBkMode then reaper.JS_GDI_SetTextBkMode(dc, 0) end
   local y = (pady or 3) * scale
   for line in (c.disp .. "\n"):gmatch("(.-)\n") do
@@ -299,10 +337,28 @@ function M.picture(ctx, c, w, h, lh, pad, pady)
     end
     y = y + lh * scale
   end
+  -- Windows GDI writes its letters with alpha 0 (it knows nothing about
+  -- transparency), so ImGui drew every letter see-through: the script
+  -- showed as dark, almost black text. Make the whole picture opaque.
+  if not M._opaque(bmp, bw, bh) and reaper.GetOS():match("Win") then
+    if reaper.JS_LICE_DestroyBitmap then reaper.JS_LICE_DestroyBitmap(bmp) end
+    return nil                  -- the ordinary box, readable, beats black text
+  end
   local img = reaper.ImGui_CreateImageFromLICE(bmp)
   if reaper.JS_LICE_DestroyBitmap then reaper.JS_LICE_DestroyBitmap(bmp) end
   c.pic, c.pic_key = img, key
   return img
+end
+
+-- Every pixel of *bmp* fully opaque. True when done.
+function M._opaque(bmp, w, h)
+  if not reaper.JS_LICE_ProcessRect then return false end
+  for _, mode in ipairs({ "SET_A", "OR" }) do
+    local ok, done = pcall(reaper.JS_LICE_ProcessRect, bmp, 0, 0, w, h,
+                           mode, 0xFF000000)
+    if ok and done ~= false then return true end
+  end
+  return false
 end
 
 -- ── Joined-letter cursor, selection and clicks ────────────────────────────
@@ -459,10 +515,65 @@ function M.next_break(ctx, txt, width)
   return nil
 end
 
+-- When *new* is *old* plus one typed Enter that landed right after a space:
+-- the 0-based offset and length of what to drop so the break is a real one.
+--   mid-line "word. |next"          -> drop the space (1)
+--   end of a wrapped line "word. |" -> drop the space and the soft break (2),
+--     so the next word simply starts the new line, as in any editor (no
+--     blank line appears)
+-- Else nil.
+function M.enter_after_space(old, new)
+  old, new = old or "", new or ""
+  if #new ~= #old + 1 then return nil end
+  local i = 1
+  while i <= #old and old:byte(i) == new:byte(i) do i = i + 1 end
+  if new:sub(i, i) ~= "\n" or new:sub(i + 1) ~= old:sub(i) then return nil end
+  local j = i - 1
+  if new:sub(j, j) == " " then return j - 1, 1 end
+  if new:sub(j, j) == "\n" and j >= 2 and new:sub(j - 1, j - 1) == " " then
+    return j - 2, 2
+  end
+  return nil
+end
+
+-- 0-based offset of the first soft break ("word \n") whose next word now
+-- fits on its line again — delete that "\n" to pull the word back up — or
+-- nil. A small margin keeps it from ever undoing what next_break just did.
+function M.next_join(ctx, txt, width)
+  if not reaper.ImGui_CalcTextSize then return nil end
+  local lines = {}
+  for line in (txt .. "\n"):gmatch("(.-)\n") do lines[#lines + 1] = line end
+  local pos = 0
+  for k = 1, #lines - 1 do
+    local line = lines[k]
+    if line:sub(-1) == " " and line:find("%S") then
+      local nw = lines[k + 1]:match("^(%S+)")
+      if nw and reaper.ImGui_CalcTextSize(ctx, line .. nw) <= width - 4 then
+        return pos + #line
+      end
+    end
+    pos = pos + #line + 1
+  end
+  return nil
+end
+
 -- The EEL callback that inserts a soft break ("\n" after a space) at the
 -- offset Lua asks for. Made once per ReaImGui context; nil when this
 -- ReaImGui lacks EEL callbacks (then wrapping waits for a click-out).
+-- "del" removes "deln" characters, only if the first is still the one Lua
+-- saw ("delc": 10 = soft break, 32 = space) — the editor may have typed
+-- since.
+-- An older ReaImGui whose EEL cannot read the text gets the insert-only
+-- callback (M._cb_del false): lines then re-flow when the editor clicks out.
 M._cbs = {}
+M._cb_del = {}
+local EEL_HEAD = 'cur = CursorPos; ss = SelectionStart; se = SelectionEnd;' ..
+  'want >= 0 ? ( InputTextCallback_InsertChars(want, "\\n"); want = -1; );'
+local EEL_DEL =
+  'del >= 0 ? ( str_getchar(#Buf, del) == delc ? ' ..
+  'InputTextCallback_DeleteChars(del, deln); del = -1; );'
+local EEL_TAIL =
+  'setc >= 0 ? ( CursorPos = setc; SelectionStart = sets; SelectionEnd = sete; setc = -1; );'
 function M._wrap_cb(ctx)
   local have = M._cbs[ctx]
   if have ~= nil then return have or nil end
@@ -471,13 +582,16 @@ function M._wrap_cb(ctx)
      and reaper.ImGui_InputTextFlags_CallbackAlways
      and reaper.ImGui_Function_SetValue then
     local ok, f = pcall(reaper.ImGui_CreateFunctionFromEEL,
-      'cur = CursorPos; ss = SelectionStart; se = SelectionEnd;' ..
-      'want >= 0 ? ( InputTextCallback_InsertChars(want, "\\n"); want = -1; );' ..
-      'setc >= 0 ? ( CursorPos = setc; SelectionStart = sets; SelectionEnd = sete; setc = -1; );')
+                        EEL_HEAD .. EEL_DEL .. EEL_TAIL)
+    M._cb_del[ctx] = (ok and f) and true or false
+    if not (ok and f) then
+      ok, f = pcall(reaper.ImGui_CreateFunctionFromEEL, EEL_HEAD .. EEL_TAIL)
+    end
     if ok and f then
       reaper.ImGui_Attach(ctx, f)
       reaper.ImGui_Function_SetValue(f, "want", -1)
       reaper.ImGui_Function_SetValue(f, "setc", -1)
+      if M._cb_del[ctx] then reaper.ImGui_Function_SetValue(f, "del", -1) end
       fn = f
     end
   end

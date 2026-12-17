@@ -46,6 +46,50 @@ for _, width in ipairs({ 75, 76, 80, 100, 141 }) do
   eq(M.soft_unwrap(txt), "alpha beta gamma delta epsilon zeta eta theta iota kappa",
      "paste round trip at width " .. width)
 end
+-- Enter typed right after a space looks like a soft break; that space must
+-- be dropped so the break is kept (0-based offset of the space).
+local function eas(a, b)
+  local o, n = M.enter_after_space(a, b)
+  return tostring(o) .. "," .. tostring(n)
+end
+eq(eas("one. two", "one. \ntwo"), "4,1", "Enter after space")
+eq(eas("one. \ntwo", "one. \n\ntwo"), "4,2",
+   "Enter at the end of a soft-wrapped line")
+eq(tostring(M.enter_after_space("one.two", "one.\ntwo")), "nil", "Enter, no space")
+eq(tostring(M.enter_after_space("one two", "one twox")), "nil", "a letter, not Enter")
+-- Live box with breaks AND joins, one fix per frame like the callback.
+local function settle(txt, width)
+  local frames = 0
+  while frames < 500 do
+    local at = M.next_break(nil, txt, width)
+    if at then
+      txt = txt:sub(1, at) .. "\n" .. txt:sub(at + 1)
+    else
+      local j = M.next_join(nil, txt, width)
+      if not j then break end
+      txt = txt:sub(1, j) .. txt:sub(j + 2)
+    end
+    frames = frames + 1
+  end
+  return txt, frames
+end
+local PARA = "alpha beta gamma. delta epsilon zeta eta theta. iota kappa lambda mu nu"
+for _, width in ipairs({ 75, 80, 100, 141, 200 }) do
+  local wrapped = M.soft_wrap(nil, PARA, width)
+  -- Editor breaks the paragraph after "gamma." (cursor after the space).
+  local at = wrapped:find("gamma. ", 1, true) + #"gamma. " - 1
+  local typed = wrapped:sub(1, at) .. "\n" .. wrapped:sub(at + 1)
+  local sp, spn = M.enter_after_space(wrapped, typed)
+  eq(tostring(sp ~= nil), "true", "typed break found at width " .. width)
+  local txt, frames = settle(typed:sub(1, sp) .. typed:sub(sp + spn + 1), width)
+  eq(tostring(frames < 500), "true", "break + re-flow settles at width " .. width)
+  eq(M.soft_unwrap(txt),
+     "alpha beta gamma.\ndelta epsilon zeta eta theta. iota kappa lambda mu nu",
+     "typed break kept, nothing lost at width " .. width)
+  -- Re-flowed: same lines as wrapping the result from scratch.
+  eq(txt, M.soft_wrap(nil, M.soft_unwrap(txt), width),
+     "lines re-flowed, no leftover short lines at width " .. width)
+end
 -- A tag pasted in the words-only view is kept, other tags stay put.
 eq(M.tags_merge("[warm] one two [slow] three", "one [pause] two three"),
    "[warm] one [pause] two [slow] three", "tag pasted in Script view")
