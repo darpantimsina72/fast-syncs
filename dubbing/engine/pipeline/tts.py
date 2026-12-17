@@ -336,7 +336,48 @@ def _split_text_for_elevenlabs(text: str,
             fixed.append(ch)
         chunks = fixed
 
-    return chunks
+    return _merge_wordless_chunks(chunks)
+
+
+# A piece with no words to speak once its [tags] are removed — "[nepali
+# accent]" on its own, a lone "[pause]", a "—" placeholder. ElevenLabs refuses
+# such a request outright: HTTP 400 "Input at position 0 has empty text".
+#
+# It happened on pasted scripts whose first paragraph was long: the accent
+# tag sits on its own line above it, the tag plus the long paragraph did not
+# fit in one request, so the tag was sent alone and the whole run failed.
+# Breaking the long paragraph by hand "fixed" it only because the tag then
+# fitted together with the first short paragraph.
+_TAG_ANY_RE = re.compile(r'\[[^\]\n]*\]')
+
+
+def _has_words(s: str) -> bool:
+    return re.search(r'\w', _TAG_ANY_RE.sub(' ', s or '')) is not None
+
+
+def _merge_wordless_chunks(chunks: list) -> list:
+    """Glue every piece without words onto the next piece (onto the previous
+    one at the very end), so no request is ever wordless. A piece may then
+    run a few characters over the packing size — harmless, the API's own
+    limit is far higher."""
+    if len(chunks) < 2:
+        return chunks
+    out, carry = [], ""
+    for ch in chunks:
+        if not _has_words(ch):
+            carry = (carry + "\n" + ch).strip() if carry else ch.strip()
+            continue
+        if carry:
+            ch = carry + "\n" + ch.lstrip()
+            carry = ""
+        out.append(ch)
+    if carry:
+        if out:
+            out[-1] = out[-1].rstrip() + "\n" + carry
+        else:
+            out = [carry]           # nothing speakable at all: let the
+                                    # caller's own error explain it
+    return out
 
 
 # ─── Multi-speaker voice map (read-only detection helpers) ──────────────────

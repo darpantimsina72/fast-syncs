@@ -41,3 +41,6 @@
 0.15.19 | Redo one line showed the whole script | Redo one line shows just that chunk's line
 0.15.20 | Bangla letters broken in Auto Sync script box | Letters joined correctly
 0.15.20 | Auto Sync kept the launch language's font | Font follows the chosen language
+0.15.21 | Own script with a long first paragraph failed ("empty text") | Runs fine, no need to break paragraphs
+0.15.21 | Script box text looked dark | Script text is white
+0.15.21 | Breaking a paragraph left single words on lines | Lines re-flow; your break is kept
