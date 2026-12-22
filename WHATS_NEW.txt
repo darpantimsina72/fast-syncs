@@ -44,3 +44,6 @@
 0.15.21 | Own script with a long first paragraph failed ("empty text") | Runs fine, no need to break paragraphs
 0.15.21 | Script box text looked dark | Script text is white
 0.15.21 | Breaking a paragraph left single words on lines | Lines re-flow; your break is kept
+0.15.22 | Auto Sync ran very long on 1-hour audio, then failed | Long audio uploads smaller, retries, and is matched in parts
+0.15.22 | Cancelling a long sync lost all the transcripts | Saved every minute; Start again reuses them
+0.15.22 | Cutting clips from m4a/mp4 was slow | Much faster
