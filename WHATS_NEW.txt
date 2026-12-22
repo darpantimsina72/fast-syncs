@@ -50,3 +50,4 @@
 0.15.23 | A few minutes of dub ran against the whole English | "Only selected Dub clips" + a time selection syncs just that part
 0.15.23 | A short dub on a long English could fail (0.15.22) | Finds the right part of the English by itself
 0.15.23 | Re-syncing moved clips that were already right | Clips you did not select stay where they are
+0.15.24 | A few minutes of dub still paid for the whole English | Picks the matching English by itself; drop the dub roughly under it
