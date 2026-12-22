@@ -169,6 +169,77 @@ class Parts(unittest.TestCase):
         self.assertEqual(m._script_window(script, dubs, 0, 99), script)
 
 
+class ShortDub(unittest.TestCase):
+    """A few minutes of dub against a 1-hour English (0.15.23)."""
+
+    def setUp(self):
+        self.keep = m._call_gemini, m._PART_WAITS
+        m._PART_WAITS = (0, 0, 0)
+        self.en, whole = hour_job()
+        inside = {e["id"] for e in self.en if 2400 <= e["position"] < 2580}
+        self.dub = number([d for d in whole
+                           if int(d["transcript"].split()[0][1:]) in inside])
+        self.first, self.last = min(inside), max(inside)
+
+    def tearDown(self):
+        m._call_gemini, m._PART_WAITS = self.keep
+
+    def run_match(self, locate_reply):
+        base = self.fake = FakeGemini()
+        self.locates = 0
+
+        def fake(prompt, *a, **k):
+            if '"ranges"' in prompt:
+                self.locates += 1
+                return locate_reply
+            return base(prompt)
+        m._call_gemini = fake
+        texts = {("en", e["id"]): e["transcript"] for e in self.en}
+        texts.update({("dub", d["id"]): d["transcript"] for d in self.dub})
+        keep = m.get_audio_for_item, m.transcribe
+        m.get_audio_for_item = lambda i, w, o, d, side=None: (side, i)
+        m.transcribe = lambda p, **k: {"text": texts[p], "speech_start": 0.0}
+        try:
+            job = [[dict(x, wav_path="x") for x in t] for t in (self.en, self.dub)]
+            return quiet(m.match_gemini, *job, "hi", "k")
+        finally:
+            m.get_audio_for_item, m.transcribe = keep
+
+    def assert_placed(self, results, located=False):
+        pos = {e["id"]: e["position"] for e in self.en}
+        word = {d["id"]: int(d["transcript"].split()[0][1:]) for d in self.dub}
+        good = [r for r in results if r["status"] == "matched"]
+        self.assertGreater(len(good), len(results) * 0.6)
+        for r in good:
+            self.assertLess(abs(r["new_position"] - pos[word[r["dub_id"]]]), 6)
+        if located:                  # leftovers lie beside the part, not at 0
+            for r in results:
+                self.assertGreater(r["new_position"], 2300)
+
+    def test_two_small_requests_when_the_part_is_found(self):
+        r, _ = self.run_match(json.dumps({"ranges": [[self.first, self.last]]}))
+        self.assert_placed(r, located=True)
+        self.assertEqual((self.locates, len(self.fake.sizes)), (1, 1))
+
+    def test_wrong_stretch_still_ends_in_the_right_place(self):
+        r, _ = self.run_match('{"ranges": [[1, 60]]}')
+        self.assert_placed(r)
+
+    def test_no_or_broken_answer_looks_through_everything(self):
+        for reply in (None, "sorry", '{"ranges": []}', '{"ranges": [[9999, 1]]}',
+                      '{"ranges": [5]}'):
+            r, _ = self.run_match(reply)
+            self.assert_placed(r)
+
+    def test_empty_answer_for_a_whole_video_is_still_a_failure(self):
+        m._call_gemini = lambda *a, **k: '{"sections": [], "unmatched_dub": [1]}'
+        en, dub = self.en[:5], self.dub[:5]
+        r, _ = quiet(m._call_gemini_sections, en, dub, "hi", "k")
+        self.assertIsNone(r)
+        (secs, _), _ = quiet(m._gemini_in_parts, en, dub, "hi", "k")
+        self.assertIsNone(secs)
+
+
 class Upload(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

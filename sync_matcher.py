@@ -1816,12 +1816,17 @@ def _load_script_text(script_text=None, script_path=None):
 
 
 def _call_gemini_sections(en_items, dub_items, dub_language, gemini_key,
-                          script_text=None, cache=None):
+                          script_text=None, cache=None, none_ok=False):
     """
     Single-call sectioned grouping. Returns:
       (sections, unmatched_dub_ids, unmatched_en_ids)
     where sections is a list of {"en": [ids], "dub": [ids]}.
     Returns None on failure.
+
+    none_ok: a proper reply whose "sections" list is empty means "nothing
+    here belongs together". That is a normal answer for one PART of a long
+    video (0.15.22 took it for a failure, so a 3-minute dub against a 1-hour
+    English died on the first part). For a whole video it stays a failure.
     """
     en_lines = [
         f"  EN[{i['id']}] @{i['position']:.2f}s ({i['duration']:.2f}s): "
@@ -1927,6 +1932,9 @@ def _call_gemini_sections(en_items, dub_items, dub_language, gemini_key,
                      if isinstance(x, (int, float, str)) and str(x).lstrip("-").isdigit()]
     unmatched_en  = [int(x) for x in unmatched_en
                      if isinstance(x, (int, float, str)) and str(x).lstrip("-").isdigit()]
+
+    if none_ok and parsed.get("sections") == []:
+        return [], unmatched_dub, unmatched_en
 
     if not clean_sections:
         # A dict with zero usable sections — '{}', an {"error": ...} object
@@ -2122,7 +2130,10 @@ def _place_with_springs(en_items, dub_items, sections, unmatched_dub_ids,
     dubs_in_order = sorted(dub_items, key=lambda d: d["position"])
 
     last_synced_end  = 0.0   # end of last SYNCED clip (Option 6a)
-    last_any_end     = 0.0   # end of last ANY clip (Unsync positioning)
+    # End of last ANY clip (Unsync positioning). Starts where this run's
+    # English starts: in a partial sync that can be minute 40, and leftovers
+    # belong beside that part, not at 0:00.
+    last_any_end     = min((e["position"] for e in en_items), default=0.0)
     unsync_positions = {}    # dub_id → new_position for Unsync clips
     order_pushes     = 0     # how many clips were pushed forward
     order_unsynced   = 0     # how many clips were sent to Unsync
@@ -2134,7 +2145,7 @@ def _place_with_springs(en_items, dub_items, sections, unmatched_dub_ids,
         if did not in placements:
             # Gemini already marked this DUB unmatched — place it on
             # the Unsync track right beside the previous clip.
-            unsync_pos = max(last_any_end, 0.0)
+            unsync_pos = last_any_end
             unsync_positions[did] = unsync_pos
             last_any_end = unsync_pos + dur
             continue
@@ -2469,8 +2480,27 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
         else:
             print("  [WARN] Sectioned call failed — trying again in parts")
 
+    # ── Step 3b: a short dub against a long English ─────────
+    # Ask once which stretch of the English it covers, then match only that.
+    if sections is None and n_clips > SINGLE_CALL_LIMIT:
+        near = _locate_dub(en_items, dub_items, dub_language, gemini_key,
+                           cache=cache)
+        if near:
+            sections, unmatched_dub_ids = _gemini_in_parts(
+                near, dub_items, dub_language, gemini_key,
+                script_text=script_text, cache=cache)
+            spoken = sum(1 for d in dub_items
+                         if (d.get("transcript") or "").strip())
+            hits = sum(len(x["dub"]) for x in sections or [])
+            if sections is not None and hits * 2 >= spoken:
+                en_items = near
+            else:
+                print("  That stretch did not fit — looking through all of "
+                      "the English instead")
+                sections = None
+
     if sections is None:
-        # ── Step 3b: matched in parts (still Gemini, still by meaning) ──
+        # ── Step 3c: matched in parts (still Gemini, still by meaning) ──
         sections, unmatched_dub_ids = _gemini_in_parts(
             en_items, dub_items, dub_language, gemini_key,
             script_text=script_text, cache=cache)
@@ -2537,6 +2567,65 @@ def _script_window(script_text, dubs_all, first, last):
     return script_text[lo:hi]
 
 
+def _locate_dub(en_items, dub_items, dub_language, gemini_key, cache=None):
+    """
+    Which stretch(es) of a long English does a short dub cover?
+
+    Returns the EN clips of those stretches plus a margin, or None when the
+    dub is not short, or no clear answer came back. This only narrows the
+    search — which clip goes where is still decided by the matching call.
+    """
+    ens  = sorted(en_items, key=lambda e: e["position"])
+    dubs = [d for d in sorted(dub_items, key=lambda d: d["position"])
+            if (d.get("transcript") or "").strip()]
+    if not dubs or (sum(d["duration"] for d in dubs)
+                    > 0.5 * sum(e["duration"] for e in ens)):
+        return None
+
+    def short(item, n):
+        return " ".join((item.get("transcript") or "").split())[:n]
+
+    # Keep the English list near 60,000 characters however long the video is.
+    width = max(25, min(120, 60000 // len(ens)))
+    if len(dubs) > 150:                       # evenly spread sample
+        dubs = [dubs[i * (len(dubs) - 1) // 149] for i in range(150)]
+    prompt = (
+        "A long English talk was dubbed only in part. Find which stretch or "
+        "stretches of the English the dubbed lines translate, by meaning.\n"
+        "Return ONLY JSON, no commentary: "
+        '{"ranges": [[<first EN id>, <last EN id>], ...]}\n'
+        "Use one range when the dubbed lines follow one continuous stretch. "
+        'If none of it matches, return {"ranges": []}.\n'
+        f"\n=== ENGLISH ===\n"
+        + "\n".join(f"EN[{e['id']}]: \"{short(e, width)}\"" for e in ens)
+        + f"\n\n=== DUBBED LINES ({dub_language}) ===\n"
+        + "\n".join(f"\"{short(d, 120)}\"" for d in dubs)
+        + "\n\nJSON:")
+    print(f"  Short dub, long English: finding which part it belongs to "
+          f"({len(prompt)} chars)")
+    raw = _call_gemini(prompt, gemini_key, cache=cache) or ""
+    index = {e["id"]: i for i, e in enumerate(ens)}
+    keep = set()
+    try:
+        ranges = json.loads(re.search(r"\{.*\}", raw, re.DOTALL).group(0))["ranges"]
+        for first, last in ranges:
+            a, b = sorted((index[int(first)], index[int(last)]))
+            margin = max(10, (b - a) // 6)
+            keep.update(range(max(0, a - margin), min(len(ens), b + margin + 1)))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        if raw:
+            _invalidate_matcher_cache(prompt, cache)
+        keep = set()
+    if not keep:
+        print("  No clear answer — looking through all of the English")
+        return None
+    near = [ens[i] for i in sorted(keep)]
+    print(f"  Found: {len(near)} of {len(ens)} EN clips, between "
+          f"{near[0]['position']:.0f}s and "
+          f"{near[-1]['position'] + near[-1]['duration']:.0f}s")
+    return near
+
+
 def _gemini_in_parts(en_items, dub_items, dub_language, gemini_key,
                      script_text=None, cache=None):
     """
@@ -2580,7 +2669,7 @@ def _gemini_in_parts(en_items, dub_items, dub_language, gemini_key,
         answer = _call_gemini_sections(
             part_en, part_dub, dub_language, gemini_key,
             script_text=_script_window(script_text, dubs, first, last),
-            cache=cache)
+            cache=cache, none_ok=True)
         if answer is None:
             return None
         en_ok, dub_ok = {e["id"] for e in part_en}, {d["id"] for d in part_dub}
@@ -2596,7 +2685,7 @@ def _gemini_in_parts(en_items, dub_items, dub_language, gemini_key,
             cache.flush(quiet=True)
         return clean
 
-    print(f"  Long video: matching {total_en} EN + {len(dubs)} DUB clips in parts")
+    print(f"  Matching {total_en} EN + {len(dubs)} DUB clips in parts")
 
     while done < total_en and free:
         part_en = ens[done:done + size]

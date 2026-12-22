@@ -464,6 +464,12 @@ The single-call matching is why this is fast. A 1-hour video is too big for one
 call, so it is matched in parts of about 200 English clips. A part that fails is
 tried again, then made smaller; if it still fails, the whole run fails.
 
+**Syncing only a few minutes?** In the Sync tab pick **Only selected Dub clips**,
+select those clips, and drag a time selection over the matching English. Only
+that is transcribed and matched; every other Dub clip stays where it is. With
+no time selection the whole English is used, and a short dub is first located
+in it with one extra call.
+
 The **translation memory** (`dubbing/data/translation_memory.db`) and the
 **transcript cache** both exist so re-running never pays twice for the same work.
 
