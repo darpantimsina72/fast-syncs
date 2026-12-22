@@ -2311,147 +2311,233 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
     # keeps the old shape even though the work overlaps: EN clip lines stream
     # under STEP 1 as they finish; DUB clip lines are held back and printed
     # under STEP 2 once every EN clip is done, then stream live from there.
-    print(f"\n{'=' * 60}")
-    print(f"  STEP 1: Transcribing {len(en_items)} EN clips "
-          f"({MAX_PARALLEL} parallel, shared with DUB)")
-    print(f"{'=' * 60}")
-    _t1 = time.time()
+    # part: en_items is only a stretch of the English (_english_stages).
+    def _transcribe_all(en_items, dub_items, part=False):
+        if dub_items:
+            print(f"\n{'=' * 60}")
+            print(f"  STEP 1: Transcribing {len(en_items)} EN clips "
+                  f"({MAX_PARALLEL} parallel, shared with DUB)")
+            print(f"{'=' * 60}")
+        _t1 = time.time()
 
-    en_paths  = _prepare_items(en_items, "en")
-    dub_paths = _prepare_items(dub_items, "dub")
-    en_by_id  = {item["id"]: item for item in en_items}
-    dub_by_id = {item["id"]: item for item in dub_items}
+        en_paths  = _prepare_items(en_items, "en")
+        dub_paths = _prepare_items(dub_items, "dub")
+        en_by_id  = {item["id"]: item for item in en_items}
+        dub_by_id = {item["id"]: item for item in dub_items}
 
-    def _print_step2_header():
+        def _print_step2_header():
+            if not dub_items:        # only more English, under STEP 3
+                return
+            print(f"  ✓ Done in {time.time() - _t1:.1f}s")
+            print(f"\n{'=' * 60}")
+            print(f"  STEP 2: Transcribing {len(dub_items)} DUB clips "
+                  f"({dub_language}, {MAX_PARALLEL} parallel, shared with EN)")
+            print(f"{'=' * 60}")
+
+        _t2 = None               # set when the STEP 2 header goes out
+        dub_held = []            # DUB clip lines finished before STEP 2 header
+        en_left  = len(en_paths)
+        if en_left == 0:
+            _print_step2_header()
+            _t2 = time.time()
+
+        last_save = time.time()
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool:
+            # EN first: the pool starts work in submit order, so EN clips tend
+            # to finish first and STEP 1 closes as early as possible.
+            futures = {}
+            for iid, path in en_paths.items():
+                futures[pool.submit(_transcribe_one, iid, path, "en",
+                                    "core" in en_by_id[iid]
+                                    or _en_needs_split(en_by_id[iid]))] = "en"
+            for iid, path in dub_paths.items():
+                futures[pool.submit(_transcribe_one, iid, path, dub_language)] = "dub"
+
+            for future in as_completed(futures):
+                # Save paid-for transcripts every minute: Cancel (or a crash)
+                # kills this process outright, so the save at the end never runs.
+                if cache is not None and time.time() - last_save > 60:
+                    cache.flush(quiet=True)
+                    last_save = time.time()
+                side = futures[future]
+                iid, result = future.result()
+                item = (en_by_id if side == "en" else dub_by_id)[iid]
+                item["transcript"]   = result["text"]
+                item["speech_start"] = result["speech_start"]
+                if side == "en" and result.get("words"):
+                    item["words"] = result["words"]
+                if "core" in item and "words" not in result:
+                    report_problem(
+                        "WARN", "EN_PART_FAILED",
+                        f"ElevenLabs could not read the English near "
+                        f"{item['position'] / 60:.0f} min. Dub lines there may be "
+                        f"on the Un sync track. Run again.")
+                line = f'  [{iid:3d}] "{result["text"][:70]}"'
+                if side == "en" and part:
+                    # Not the "[N]" shape: Lua would count these against the
+                    # number of clips on the track and overrun its bar.
+                    line = f'  EN @{item["position"]:.0f}s "{result["text"][:70]}"'
+                if side == "en":
+                    print(line)
+                    en_left -= 1
+                    if en_left == 0:
+                        _print_step2_header()
+                        _t2 = time.time()
+                        for held in dub_held:
+                            print(held)
+                        dub_held = []
+                elif _t2 is None:
+                    dub_held.append(line)
+                else:
+                    print(line)
+
+        # "Done in" for STEP 2 covers the whole shared pool (EN + DUB overlap),
+        # which is the real wall-clock cost of transcription.
         print(f"  ✓ Done in {time.time() - _t1:.1f}s")
-        print(f"\n{'=' * 60}")
-        print(f"  STEP 2: Transcribing {len(dub_items)} DUB clips "
-              f"({dub_language}, {MAX_PARALLEL} parallel, shared with EN)")
-        print(f"{'=' * 60}")
 
-    _t2 = None               # set when the STEP 2 header goes out
-    dub_held = []            # DUB clip lines finished before STEP 2 header
-    en_left  = len(en_paths)
-    if en_left == 0:
-        _print_step2_header()
-        _t2 = time.time()
-
-    last_save = time.time()
-    with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool:
-        # EN first: the pool starts work in submit order, so EN clips tend
-        # to finish first and STEP 1 closes as early as possible.
-        futures = {}
-        for iid, path in en_paths.items():
-            futures[pool.submit(_transcribe_one, iid, path, "en",
-                                _en_needs_split(en_by_id[iid]))] = "en"
-        for iid, path in dub_paths.items():
-            futures[pool.submit(_transcribe_one, iid, path, dub_language)] = "dub"
-
-        for future in as_completed(futures):
-            # Save paid-for transcripts every minute: Cancel (or a crash)
-            # kills this process outright, so the save at the end never runs.
-            if cache is not None and time.time() - last_save > 60:
-                cache.flush(quiet=True)
-                last_save = time.time()
-            side = futures[future]
-            iid, result = future.result()
-            item = (en_by_id if side == "en" else dub_by_id)[iid]
-            item["transcript"]   = result["text"]
-            item["speech_start"] = result["speech_start"]
-            if side == "en" and result.get("words"):
-                item["words"] = result["words"]
-            line = f'  [{iid:3d}] "{result["text"][:70]}"'
-            if side == "en":
-                print(line)
-                en_left -= 1
-                if en_left == 0:
-                    _print_step2_header()
-                    _t2 = time.time()
-                    for held in dub_held:
-                        print(held)
-                    dub_held = []
-            elif _t2 is None:
-                dub_held.append(line)
-            else:
-                print(line)
-
-    # "Done in" for STEP 2 covers the whole shared pool (EN + DUB overlap),
-    # which is the real wall-clock cost of transcription.
-    print(f"  ✓ Done in {time.time() - _t1:.1f}s")
-
-    # ── ASR sanity gate ──────────────────────────────────────
-    # transcribe() returns "" on every failure (bad key, HTTP 401, network,
-    # SSL, missing audio). Feeding all-empty transcripts to Gemini "succeeds":
-    # the model dutifully reports everything unmatched and the run exits 0.
-    # A wholesale ASR outage must be a hard error instead.
-    def _empty_count(items):
-        return sum(1 for i in items if not (i.get("transcript") or "").strip())
-    en_empty, dub_empty = _empty_count(en_items), _empty_count(dub_items)
-    if (en_items and en_empty == len(en_items)) or \
-       (dub_items and dub_empty == len(dub_items)):
-        print(f"\n  [ERROR] Transcription produced NO text "
-              f"(EN empty: {en_empty}/{len(en_items)}, "
-              f"DUB empty: {dub_empty}/{len(dub_items)}).")
-        print("          The ASR provider failed wholesale — matching would "
-              "be meaningless. NOT proceeding.")
-        print("          Check the [ASR] errors above: key valid? network/SSL "
-              "OK? audio files readable?")
-        raise SystemExit(1)
-    if en_empty > len(en_items) // 2 or dub_empty > len(dub_items) // 2:
-        print(f"  [WARN] Many empty transcripts (EN {en_empty}/{len(en_items)}, "
-              f"DUB {dub_empty}/{len(dub_items)}) — match quality will suffer; "
-              "check ASR errors above")
-        report_problem("WARN", "ASR_MOSTLY_EMPTY",
-                       f"More than half the clips transcribed to nothing "
-                       f"(EN {en_empty}/{len(en_items)}, "
-                       f"DUB {dub_empty}/{len(dub_items)}).")
-
-    # ── Identical-transcript gate ────────────────────────────
-    # The failure mode the empty-gate above cannot see: slicing failed, every
-    # clip on the track was transcribed from the WHOLE source file, so every
-    # transcript is the same non-empty string. Gemini then has nothing to tell
-    # the clips apart and the run ends with most clips on the Un sync track —
-    # which is what "the sync throws my dub away" looks like from the timeline.
-    def _dup_ratio(items):
-        texts = [(i.get("transcript") or "").strip() for i in items]
-        texts = [t for t in texts if t]
-        if len(texts) < 3:
-            return 0.0, 0, 0
-        from collections import Counter
-        top_text, top_n = Counter(texts).most_common(1)[0]
-        return top_n / float(len(texts)), top_n, len(texts)
-
-    for _label, _items in (("EN", en_items), ("DUB", dub_items)):
-        _ratio, _n, _tot = _dup_ratio(_items)
-        if _ratio >= 0.9:
-            print(f"\n  [ERROR] {_n}/{_tot} {_label} clips produced the SAME "
-                  f"transcript.")
-            print("          Per-clip audio slicing failed, so every clip was "
-                  "transcribed from the whole source file.")
-            print("          Matching cannot work on identical text. NOT "
-                  "proceeding.")
-            print("          Fix: convert the track's media to .wav, or install "
-                  "ffmpeg so non-WAV formats can be sliced.")
-            report_problem("ERROR", "IDENTICAL_TRANSCRIPTS",
-                           f"{_n} of {_tot} {_label} clips transcribed to the "
-                           f"same text — per-clip slicing failed. Convert the "
-                           f"media to .wav or install ffmpeg.")
-            print_problems()
+    def _check_transcripts(en_items, dub_items):
+        # ── ASR sanity gate ──────────────────────────────────────
+        # transcribe() returns "" on every failure (bad key, HTTP 401, network,
+        # SSL, missing audio). Feeding all-empty transcripts to Gemini "succeeds":
+        # the model dutifully reports everything unmatched and the run exits 0.
+        # A wholesale ASR outage must be a hard error instead.
+        def _empty_count(items):
+            return sum(1 for i in items if not (i.get("transcript") or "").strip())
+        en_empty, dub_empty = _empty_count(en_items), _empty_count(dub_items)
+        if (en_items and en_empty == len(en_items)) or \
+           (dub_items and dub_empty == len(dub_items)):
+            print(f"\n  [ERROR] Transcription produced NO text "
+                  f"(EN empty: {en_empty}/{len(en_items)}, "
+                  f"DUB empty: {dub_empty}/{len(dub_items)}).")
+            print("          The ASR provider failed wholesale — matching would "
+                  "be meaningless. NOT proceeding.")
+            print("          Check the [ASR] errors above: key valid? network/SSL "
+                  "OK? audio files readable?")
             raise SystemExit(1)
-        if _ratio >= 0.5:
-            print(f"  [WARN] {_n}/{_tot} {_label} clips share one transcript — "
-                  "slicing may be partly failing.")
-            report_problem("WARN", "REPEATED_TRANSCRIPTS",
-                           f"{_n} of {_tot} {_label} clips share one "
-                           f"transcript; matching accuracy will be poor.")
+        if en_empty > len(en_items) // 2 or dub_empty > len(dub_items) // 2:
+            print(f"  [WARN] Many empty transcripts (EN {en_empty}/{len(en_items)}, "
+                  f"DUB {dub_empty}/{len(dub_items)}) — match quality will suffer; "
+                  "check ASR errors above")
+            report_problem("WARN", "ASR_MOSTLY_EMPTY",
+                           f"More than half the clips transcribed to nothing "
+                           f"(EN {en_empty}/{len(en_items)}, "
+                           f"DUB {dub_empty}/{len(dub_items)}).")
 
-    # ── Long English clips → sentence pieces (v0.15.7) ───────
-    # Runs AFTER the gates above (they judge the real clips) and before
-    # matching, so Gemini and the spring placer only ever see the pieces.
-    en_items = split_long_en_items(en_items)
+        # ── Identical-transcript gate ────────────────────────────
+        # The failure mode the empty-gate above cannot see: slicing failed, every
+        # clip on the track was transcribed from the WHOLE source file, so every
+        # transcript is the same non-empty string. Gemini then has nothing to tell
+        # the clips apart and the run ends with most clips on the Un sync track —
+        # which is what "the sync throws my dub away" looks like from the timeline.
+        def _dup_ratio(items):
+            texts = [(i.get("transcript") or "").strip() for i in items]
+            texts = [t for t in texts if t]
+            if len(texts) < 3:
+                return 0.0, 0, 0
+            from collections import Counter
+            top_text, top_n = Counter(texts).most_common(1)[0]
+            return top_n / float(len(texts)), top_n, len(texts)
+
+        for _label, _items in (("EN", en_items), ("DUB", dub_items)):
+            _ratio, _n, _tot = _dup_ratio(_items)
+            if _ratio >= 0.9:
+                print(f"\n  [ERROR] {_n}/{_tot} {_label} clips produced the SAME "
+                      f"transcript.")
+                print("          Per-clip audio slicing failed, so every clip was "
+                      "transcribed from the whole source file.")
+                print("          Matching cannot work on identical text. NOT "
+                      "proceeding.")
+                print("          Fix: convert the track's media to .wav, or install "
+                      "ffmpeg so non-WAV formats can be sliced.")
+                report_problem("ERROR", "IDENTICAL_TRANSCRIPTS",
+                               f"{_n} of {_tot} {_label} clips transcribed to the "
+                               f"same text — per-clip slicing failed. Convert the "
+                               f"media to .wav or install ffmpeg.")
+                print_problems()
+                raise SystemExit(1)
+            if _ratio >= 0.5:
+                print(f"  [WARN] {_n}/{_tot} {_label} clips share one transcript — "
+                      "slicing may be partly failing.")
+                report_problem("WARN", "REPEATED_TRANSCRIPTS",
+                               f"{_n} of {_tot} {_label} clips share one "
+                               f"transcript; matching accuracy will be poor.")
+
+    def _matching_failed():
+        # Gemini matching is the ONLY matching method. A failure here must
+        # surface as a hard error — never silently produce results from a
+        # different algorithm (the old duration fallback misplaced clips
+        # with no warning the user could see).
+        print("  [ERROR] Gemini matching failed — sectioned AND batched "
+              "attempts both returned nothing.")
+        print("          NOT falling back to any other matching method.")
+        print("          Check the log above for the cause. Common ones:")
+        print("            - gateway base URL unreachable / wrong "
+              "(SYNC_GEMINI_BASE_URL)")
+        print("            - invalid or expired key for the chosen backend")
+        print("            - wrong model name for this backend")
+        raise SystemExit(1)
 
     # Resolve dubbing script (optional — boosts Gemini's grouping accuracy)
     script_text = _load_script_text(script_text, script_path)
+
+    sections          = None
+    unmatched_dub_ids = []
+
+    # ── A short dub: only the English it needs (v0.15.24) ────
+    units, stages = [], []
+    if (asr_provider or "").lower() == "elevenlabs":
+        units, stages = _english_stages(en_items, dub_items, cache)
+    if stages:
+        have, near_ok = set(), False
+        for n, stage in enumerate(stages):
+            final = n == len(stages) - 1
+            fresh = [units[i] for i in sorted(stage - have)]
+            have |= stage
+            if n:
+                print("  Not (all of) it — listening to "
+                      + ("the rest of the English" if final
+                         else "more English around it"))
+            _transcribe_all(fresh, dub_items if n == 0 else [], part=True)
+            if n == 0:
+                _check_transcripts([], dub_items)
+                print(f"\n{'=' * 60}")
+                print("  STEP 3: Finding the English this dub belongs to")
+                print(f"{'=' * 60}")
+            pieces = split_long_en_items(_join_blocks([units[i] for i in sorted(have)]))
+            if final:
+                break
+            if not any((e.get("transcript") or "").strip() for e in pieces):
+                continue
+            near = _locate_dub(pieces, dub_items, dub_language, gemini_key,
+                               cache=cache, always=True)
+            if near == []:
+                continue             # answered: the dub is not from here
+            found, lost = _gemini_in_parts(
+                near or pieces, dub_items, dub_language, gemini_key,
+                script_text=script_text, cache=cache, none_ok=True)
+            if found is None:
+                _matching_failed()   # AI server down: do not pay for more
+            if _stretch_fits(found, pieces, dub_items, units, have):
+                sections, unmatched_dub_ids, near_ok = found, lost, True
+                break
+        en_items = pieces
+        if near_ok:
+            used = sum(units[i]["duration"] for i in have) / 60.0
+            print(f"  ✓ Only {used:.0f} min of English was needed")
+        else:
+            _check_transcripts(en_items, [])
+            report_problem(
+                "INFO", "SEARCHED_ALL_ENGLISH",
+                "The dub clips were not near their English, so all of the "
+                "English was used. Put them roughly under it, or mark the "
+                "part, to save time and credits.")
+    else:
+        _transcribe_all(en_items, dub_items)
+        _check_transcripts(en_items, dub_items)
+        # ── Long English clips → sentence pieces (v0.15.7) ───
+        # Runs AFTER the gates above (they judge the real clips) and before
+        # matching, so Gemini and the spring placer only see the pieces.
+        en_items = split_long_en_items(en_items)
 
     # ── Step 3a: Try single-call sectioned grouping (preferred) ─────
     print(f"\n{'=' * 60}")
@@ -2463,11 +2549,9 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
     # characters — more than a gateway will answer in one go — so big jobs
     # are matched in parts (_gemini_in_parts). A failed single call goes the
     # same way.
-    sections      = None
-    unmatched_dub_ids = []
     n_clips = len(en_items) + len(dub_items)
 
-    if n_clips <= SINGLE_CALL_LIMIT:
+    if sections is None and n_clips <= SINGLE_CALL_LIMIT:
         print(f"  Using sectioned single-call mode "
               f"(EN={len(en_items)} + DUB={len(dub_items)} ≤ {SINGLE_CALL_LIMIT})")
         sec_result = _call_gemini_sections(en_items, dub_items, dub_language,
@@ -2505,19 +2589,7 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
             en_items, dub_items, dub_language, gemini_key,
             script_text=script_text, cache=cache)
         if sections is None:
-            # Gemini matching is the ONLY matching method. A failure here must
-            # surface as a hard error — never silently produce results from a
-            # different algorithm (the old duration fallback misplaced clips
-            # with no warning the user could see).
-            print("  [ERROR] Gemini matching failed — sectioned AND batched "
-                  "attempts both returned nothing.")
-            print("          NOT falling back to any other matching method.")
-            print("          Check the log above for the cause. Common ones:")
-            print("            - gateway base URL unreachable / wrong "
-                  "(SYNC_GEMINI_BASE_URL)")
-            print("            - invalid or expired key for the chosen backend")
-            print("            - wrong model name for this backend")
-            raise SystemExit(1)
+            _matching_failed()
 
     print(f"\n  Total sections: {len(sections)}  ✓ {time.time() - _t3:.1f}s")
 
@@ -2567,18 +2639,158 @@ def _script_window(script_text, dubs_all, first, last):
     return script_text[lo:hi]
 
 
-def _locate_dub(en_items, dub_items, dub_language, gemini_key, cache=None):
+# ── Only the English a short dub needs (v0.15.24) ─────────────
+# Three minutes of dub against a 1-hour English used to pay for the whole
+# hour. Editors usually drop a new dub roughly where it belongs, so the English
+# under the dub clips is tried first. Gemini must confirm by meaning that the
+# dub really is from there; if not, the search widens, and in the end takes
+# all of the English — never a placement by position alone.
+_BLOCK_SEC      = 120.0     # long EN clips are listened to in blocks this long
+_BLOCK_EDGE     = 1.0       # extra audio each side, so no word is cut in half
+_NEAR_MIN_EN    = 600.0     # shorter English: not worth narrowing
+_NEAR_PADS      = (60.0, 900.0)   # seconds around the dub: first try, second try
+
+
+def _english_units(en_items):
+    """The English as small units: short clips as they are, long clips as
+    fixed blocks. Blocks sit on a fixed grid of the SOURCE file, so another
+    run on another part finds the same blocks in the transcript cache."""
+    units = []
+    for clip in sorted(en_items, key=lambda e: e["position"]):
+        length, offset = clip["duration"], clip.get("take_offset", 0.0)
+        if length < 2 * _BLOCK_SEC:
+            units.append(dict(clip))
+            continue
+        k = int(offset // _BLOCK_SEC)
+        while k * _BLOCK_SEC < offset + length - 0.05:
+            a = max(offset, k * _BLOCK_SEC)                    # source time
+            b = min(offset + length, (k + 1) * _BLOCK_SEC)
+            lead = min(_BLOCK_EDGE, a - offset)
+            tail = min(_BLOCK_EDGE, offset + length - b)
+            unit = dict(clip)
+            unit.update({"position": clip["position"] + (a - offset) - lead,
+                         "take_offset": a - lead,
+                         "duration": lead + (b - a) + tail,
+                         "clip": clip["id"], "k": k,
+                         "core": (lead, lead + b - a)})
+            units.append(unit)
+            k += 1
+    for i, u in enumerate(units, 1):
+        u["id"] = i
+    return units
+
+
+def _join_blocks(units):
+    """Neighbouring blocks of one clip back into one clip with word timings."""
+    out = []
+    for u in units:
+        if "core" not in u:
+            out.append(dict(u))
+            continue
+        lo, hi = u["core"]
+        start  = u["position"] + lo
+        words  = [w for w in u.get("words") or [] if lo <= w["start"] < hi]
+        last   = out[-1] if out else {}
+        if last.get("clip") != u["clip"] or last.get("k") != u["k"] - 1:
+            last = dict(u, position=start, duration=0.0, words=[], speech_start=0.0)
+            last.pop("core")
+            out.append(last)
+        shift = start - last["position"]
+        last["words"] += [dict(w, start=w["start"] - lo + shift,
+                               end=min(w["end"], hi) - lo + shift) for w in words]
+        last["duration"] = shift + hi - lo
+        last["k"] = u["k"]
+    joined = []
+    for e in out:
+        if "clip" in e:
+            if not e["words"]:
+                continue                      # music or silence only
+            e["transcript"] = " ".join(w["text"] for w in e["words"])
+        joined.append(e)
+    return joined
+
+
+def _english_stages(en_items, dub_items, cache=None):
+    """
+    Which English to listen to, step by step.
+    Returns (units, [set of unit indexes, …]) — each step contains the one
+    before, the last is everything. ([], []) = just use all of it.
+    """
+    total  = sum(e["duration"] for e in en_items)
+    spoken = sum(d["duration"] for d in dub_items)
+    if (not dub_items or total < _NEAR_MIN_EN or spoken * 3 > total
+            or _EN_SPLIT_MIN_SEC <= 0):
+        return [], []
+    # Already heard in full on this computer → using all of it costs nothing.
+    long_ones = [e for e in en_items if e["duration"] >= 2 * _BLOCK_SEC]
+    if long_ones and cache is not None:
+        def heard(e):
+            path = get_audio_for_item(e["id"], e["wav_path"],
+                                      e.get("take_offset", 0.0),
+                                      e["duration"], side="en")
+            got = path and cache.get(path, "transcribe", "en", "elevenlabs")
+            return bool(got and got.get("words"))
+        if all(heard(e) for e in long_ones):
+            return [], []
+
+    units  = _english_units(en_items)
+    stages = []
+    for pad in _NEAR_PADS:
+        pad += spoken * 0.25           # the dub may run shorter than the English
+        near = {i for i, u in enumerate(units)
+                if any(u["position"] < d["position"] + d["duration"] + pad
+                       and d["position"] - pad < u["position"] + u["duration"]
+                       for d in dub_items)}
+        if sum(units[i]["duration"] for i in near) > 0.7 * total:
+            break
+        if near and (not stages or near != stages[-1]):
+            stages.append(near)
+    if not stages:
+        return [], []
+    first = sum(units[i]["duration"] for i in stages[0]) / 60.0
+    print(f"  Short dub: trying the {first:.0f} min of English around it "
+          f"first (of {total / 60.0:.0f} min)")
+    return units, stages + [set(range(len(units)))]
+
+
+def _stretch_fits(sections, pieces, dub_items, units, have):
+    """Did this stretch of English cover the dub? Nearly everything matched,
+    or most of it without touching an end where more English follows."""
+    spoken = sum(1 for d in dub_items if (d.get("transcript") or "").strip())
+    hits   = sum(len(x["dub"]) for x in sections)
+    if hits >= 0.9 * spoken:
+        return True
+    if hits < 0.7 * spoken:
+        return False
+    pieces = sorted(pieces, key=lambda e: e["position"])
+    edge = set()
+    for i in have:
+        u = units[i]
+        a, b = u["position"], u["position"] + u["duration"]
+        if i > 0 and i - 1 not in have:
+            edge.update(e["id"] for e in
+                        [e for e in pieces if e["position"] >= a - 0.01][:3])
+        if i + 1 < len(units) and i + 1 not in have:
+            edge.update(e["id"] for e in
+                        [e for e in pieces if e["position"] < b][-3:])
+    return not any(edge.intersection(x["en"]) for x in sections)
+
+
+def _locate_dub(en_items, dub_items, dub_language, gemini_key, cache=None,
+                always=False):
     """
     Which stretch(es) of a long English does a short dub cover?
 
-    Returns the EN clips of those stretches plus a margin, or None when the
-    dub is not short, or no clear answer came back. This only narrows the
+    Returns the EN clips of those stretches plus a margin, [] when the answer
+    is "none of this", or None when no clear answer came back or the dub is
+    not short (always=True skips that last check). This only narrows the
     search — which clip goes where is still decided by the matching call.
     """
     ens  = sorted(en_items, key=lambda e: e["position"])
     dubs = [d for d in sorted(dub_items, key=lambda d: d["position"])
             if (d.get("transcript") or "").strip()]
-    if not dubs or (sum(d["duration"] for d in dubs)
+    if not dubs or not ens or (not always and
+                    sum(d["duration"] for d in dubs)
                     > 0.5 * sum(e["duration"] for e in ens)):
         return None
 
@@ -2608,6 +2820,9 @@ def _locate_dub(en_items, dub_items, dub_language, gemini_key, cache=None):
     keep = set()
     try:
         ranges = json.loads(re.search(r"\{.*\}", raw, re.DOTALL).group(0))["ranges"]
+        if ranges == []:
+            print("  The dub is not from this English")
+            return []
         for first, last in ranges:
             a, b = sorted((index[int(first)], index[int(last)]))
             margin = max(10, (b - a) // 6)
@@ -2627,10 +2842,11 @@ def _locate_dub(en_items, dub_items, dub_language, gemini_key, cache=None):
 
 
 def _gemini_in_parts(en_items, dub_items, dub_language, gemini_key,
-                     script_text=None, cache=None):
+                     script_text=None, cache=None, none_ok=False):
     """
     Match a long video a few minutes at a time.
     Returns (sections, unmatched_dub_ids) or (None, None) on failure.
+    Finding nothing at all is a failure too, unless none_ok.
 
     Each part is the next ~200 EN clips plus the not-yet-matched DUB clips
     that should cover them, with plenty to spare. DUB clips are taken in
@@ -2782,7 +2998,7 @@ def _gemini_in_parts(en_items, dub_items, dub_language, gemini_key,
             sections.append(x)
             free.difference_update(x["dub"])
 
-    if not sections:
+    if not sections and not none_ok:
         return None, None
     start_of = {e["id"]: e["position"] for e in ens}
     sections.sort(key=lambda x: min(start_of[i] for i in x["en"]))

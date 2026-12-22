@@ -1,6 +1,6 @@
 -- @description Fast Syncs — AI dubbing sync for REAPER
 -- @author darpantimsina72
--- @version 0.15.23
+-- @version 0.15.24
 -- @about
 --   Transcribes your Dialogue VO and Dub tracks, asks Gemini which dubbed clip
 --   means the same thing as which English clip, and moves each dubbed clip to
@@ -727,8 +727,8 @@ local function get_items_sorted(track)
 end
 
 -- Partial sync (0.15.23): "all" = both whole tracks; "selected" = only the Dub
--- clips selected in REAPER, against the English inside the time selection (the
--- whole English when nothing is marked). Never saved: a forgotten choice must
+-- clips selected in REAPER, against the English inside the time selection (when
+-- nothing is marked, Python finds the English, starting under those clips). Never saved: a forgotten choice must
 -- not quietly shrink the next run.
 local SYNC_SCOPE = "all"
 
@@ -811,7 +811,7 @@ local function scope_summary()
   for _, d in ipairs(dub) do secs = secs + d.len end
   _scope_text = string.format("%d Dub clips (%s)  ·  English: %s", #dub, mmss(secs),
     area and (mmss(area[1]) .. " – " .. mmss(area[2]))
-    or "all of it. Mark the matching part on the timeline to save time and credits.")
+    or "found automatically, starting under these clips. Keep them roughly under their English.")
   return _scope_text
 end
 
