@@ -456,13 +456,13 @@ These are the design principles you can see everywhere in the code:
 | Step | Who | How many calls |
 |---|---|---|
 | Transcribe each clip | ElevenLabs Scribe | 1 per clip (8 at a time) — **cached** |
-| Match everything | Gemini | **1 call total**, no matter how many clips (up to 5,000) |
+| Match everything | Gemini | **1 call** up to 700 clips; longer videos go in parts (about 5 calls for 1 hour) |
 | Translate / review / punctuate | Your LLM | 3 calls (Robot 2 only) |
 | Speak the script | ElevenLabs TTS | a few long calls, not one per sentence |
 
-The single-call matching is why this is fast. Gemini 2.5 Pro reads thousands of
-clips in one prompt. Only if that fails does it fall back to a batched
-one-pair-at-a-time prompt.
+The single-call matching is why this is fast. A 1-hour video is too big for one
+call, so it is matched in parts of about 200 English clips. A part that fails is
+tried again, then made smaller; if it still fails, the whole run fails.
 
 The **translation memory** (`dubbing/data/translation_memory.db`) and the
 **transcript cache** both exist so re-running never pays twice for the same work.

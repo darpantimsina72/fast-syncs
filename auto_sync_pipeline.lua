@@ -1,6 +1,6 @@
 -- @description Fast Syncs — AI dubbing sync for REAPER
 -- @author darpantimsina72
--- @version 0.15.21
+-- @version 0.15.22
 -- @about
 --   Transcribes your Dialogue VO and Dub tracks, asks Gemini which dubbed clip
 --   means the same thing as which English clip, and moves each dubbed clip to
@@ -1997,6 +1997,13 @@ local function poll_python_step()
           end
           if line:find("STEP 3", 1, true) then
             _poll_step_phase = 3; _ui_progress = math.max(_ui_progress, 0.75)
+          end
+          -- Long videos are matched in parts: "PART 400/950" moves the bar
+          -- through 75–88% instead of letting it look stuck.
+          local pd, pt = line:match("PART (%d+)/(%d+)")
+          if pd and tonumber(pt) > 0 then
+            _ui_progress = math.max(_ui_progress,
+              0.75 + 0.13 * math.min(1, tonumber(pd) / tonumber(pt)))
           end
           if line:find("STEP 4", 1, true) then
             _poll_step_phase = 4; _ui_progress = math.max(_ui_progress, 0.88)

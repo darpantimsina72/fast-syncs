@@ -23,6 +23,7 @@ import hashlib
 import tempfile
 import subprocess
 import base64
+import contextlib
 import ssl
 import wave
 import urllib.request
@@ -31,7 +32,6 @@ import threading
 import atexit
 import shutil
 from pathlib import Path
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Always resolve paths relative to THIS script file, not the
@@ -456,10 +456,19 @@ def extract_chunk_ffmpeg(wav_path, take_offset, duration, out_path):
         raise RuntimeError(
             "ffmpeg not found (checked PATH, ffmpeg/, dubbing/ffmpeg/ and the "
             "standard install locations) — cannot slice this audio format")
+    # "-ss" BEFORE "-i" jumps straight to the clip; after it, ffmpeg decodes
+    # the file from the start every time. On a 1-hour .m4a that was up to
+    # 1.5 s per clip — many silent minutes for ~1,000 clips. Only for
+    # containers that carry an index (the jump is sample-accurate there); raw
+    # streams such as .aac can only guess, so they keep the slow exact way.
+    indexed = os.path.splitext(wav_path)[1].lower() in (
+        ".m4a", ".mp4", ".mov", ".m4v", ".m4b", ".mkv")
+    seek = ["-ss", str(take_offset)]
     cmd = [
-        FFMPEG_PATH, "-y",
+        FFMPEG_PATH, "-nostdin", "-y",
+        *(seek if indexed else []),
         "-i", wav_path,
-        "-ss", str(take_offset),
+        *([] if indexed else seek),
         "-t",  str(duration),
         "-ar", "16000",
         "-ac", "1",
@@ -668,6 +677,125 @@ def _multipart_encode(fields, files):
     return body, f"multipart/form-data; boundary={boundary}"
 
 
+# A 1-hour English clip used to go up as the raw WAV (up to ~1 GB) with a
+# fixed 120 s wait and no second try: a long wait, then "read operation timed
+# out", no text, failed run. The dubbing engine got the same fixes earlier
+# (dubbing/engine/pipeline/stt.py) — keep the two in step.
+_STT_WAITS       = (5, 15, 45)   # seconds before attempts 2, 3, 4
+_STT_LONG_SEC    = 60.0          # clips this long are compressed for upload
+_STT_BEAT_SECS   = 30.0          # "still waiting" line in the log
+# Clips in a row that failed every attempt. From the third on, the service or
+# the network is down: stop retrying each of ~1,000 clips for a minute.
+_STT_GAVE_UP     = 0
+
+
+def _stt_timeout_for(seconds):
+    """How long ElevenLabs may stay silent: 2 s per second of audio, at least
+    2 minutes (short clips) / 5 minutes (long ones), at most 30 minutes."""
+    floor = 300.0 if seconds >= _STT_LONG_SEC else 120.0
+    return max(floor, min(seconds * 2.0, 1800.0))
+
+
+def _audio_seconds(path):
+    """Length of an audio file in seconds; a size-based guess if unreadable."""
+    if HAS_SOUNDFILE:
+        try:
+            with sf.SoundFile(path) as f:
+                return f.frames / float(f.samplerate)
+        except Exception:
+            pass
+    secs = _wav_duration(path)
+    if secs:
+        return secs
+    try:
+        return os.path.getsize(path) / 16000.0      # ~128 kbps
+    except OSError:
+        return 0.0
+
+
+def _small_copy_for_upload(audio_path, seconds):
+    """Mono 16 kHz FLAC copy of a long uncompressed clip, or None.
+
+    16 kHz is what speech recognition works at, and FLAC keeps every word at
+    the same second, so timings are unchanged while a 1 GB WAV shrinks to
+    well under 100 MB. Already-compressed files (mp3, m4a…) go up as they
+    are. Any doubt → None and the original file is uploaded.
+    """
+    if (seconds < _STT_LONG_SEC or not FFMPEG_PATH
+            or not audio_path.lower().endswith((".wav", ".aif", ".aiff"))):
+        return None
+    fd, tmp = tempfile.mkstemp(prefix="stt_", suffix=".flac", dir=get_temp_dir())
+    os.close(fd)
+    try:
+        done = subprocess.run(
+            [FFMPEG_PATH, "-nostdin", "-loglevel", "error", "-y",
+             "-i", audio_path, "-vn", "-ac", "1", "-ar", "16000",
+             "-sample_fmt", "s16", "-c:a", "flac", tmp],
+            capture_output=True, timeout=max(120.0, seconds),
+            creationflags=_NO_WINDOW_FLAGS)
+        if (done.returncode == 0
+                and 0 < os.path.getsize(tmp) < os.path.getsize(audio_path)):
+            return tmp
+    except Exception:
+        pass
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    return None
+
+
+@contextlib.contextmanager
+def _still_waiting(what):
+    """Print a line every 30 s so "working" and "stuck" look different."""
+    stop = threading.Event()
+    t0 = time.time()
+
+    def beat():
+        while not stop.wait(_STT_BEAT_SECS):
+            print(f"    … still waiting for {what} ({int(time.time() - t0)}s)")
+
+    th = threading.Thread(target=beat, daemon=True)
+    th.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        th.join(timeout=1.0)
+
+
+def _elevenlabs_request(fields, name, data, mime, api_key, timeout):
+    """One upload. Returns (result or None, worth_retrying, wait_hint_secs)."""
+    if _USE_PROXY:
+        status, result = _proxy_post(
+            "/v1/elevenlabs/stt", multipart=(fields, (name, data, mime)),
+            timeout=timeout)
+        return (result or None,
+                status in (0, 429) or status >= 500, 0.0)
+    body, content_type = _multipart_encode(fields, {"file": (name, data, mime)})
+    req = urllib.request.Request(
+        "https://api.elevenlabs.io/v1/speech-to-text", data=body,
+        headers={"Content-Type": content_type, "xi-api-key": api_key})
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read()), False, 0.0
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode()[:200]
+        except Exception:
+            pass
+        print(f"    [11LABS] HTTP {e.code}: {e.reason} — {err_body}")
+        try:
+            hint = min(float((e.headers or {}).get("Retry-After") or 0), 120.0)
+        except (TypeError, ValueError):
+            hint = 0.0
+        return None, e.code == 429 or e.code >= 500, hint
+    except Exception as e:
+        print(f"    [11LABS] Error: {e}")
+        return None, True, 0.0
+
+
 def transcribe_elevenlabs(audio_path, language, api_key):
     """
     Transcribe audio using ElevenLabs Scribe v2.
@@ -680,14 +808,23 @@ def transcribe_elevenlabs(audio_path, language, api_key):
     However, speech_start from ElevenLabs word timestamps is very
     accurate — this improves silence correction alignment.
     """
+    global _STT_GAVE_UP
     empty = {"text": "", "speech_start": 0.0, "speech_end": 0.0}
 
+    seconds = _audio_seconds(audio_path)
+    small = _small_copy_for_upload(audio_path, seconds)
     try:
-        with open(audio_path, "rb") as f:
+        with open(small or audio_path, "rb") as f:
             audio_data = f.read()
     except Exception as e:
         print(f"    [11LABS] Could not read audio: {e}")
         return empty
+    finally:
+        if small:
+            try:
+                os.remove(small)
+            except OSError:
+                pass
 
     # Build multipart request.
     # Default: omit language_code so Scribe auto-detects (usually most
@@ -702,43 +839,35 @@ def transcribe_elevenlabs(audio_path, language, api_key):
         fields["language_code"] = language
         print(f"    [11LABS] forcing language_code={language}")
 
-    if _USE_PROXY:
-        status, result = _proxy_post(
-            "/v1/elevenlabs/stt",
-            multipart=(fields, (os.path.basename(audio_path), audio_data, "audio/wav")),
-            timeout=120,
-        )
-        if not result:
-            return empty
-    else:
-        files = {
-            "file": (os.path.basename(audio_path), audio_data, "audio/wav")
-        }
-        body, content_type = _multipart_encode(fields, files)
+    name = os.path.basename(audio_path)
+    mime = "audio/wav"
+    if small:
+        name = os.path.splitext(name)[0] + ".flac"
+        mime = "audio/flac"
+    timeout = _stt_timeout_for(seconds)
+    if seconds >= _STT_LONG_SEC:
+        print(f"    [11LABS] long clip: {seconds / 60:.1f} min, uploading "
+              f"{len(audio_data) / 1048576:.0f} MB")
 
-        req = urllib.request.Request(
-            "https://api.elevenlabs.io/v1/speech-to-text",
-            data=body,
-            headers={
-                "Content-Type": content_type,
-                "xi-api-key": api_key,
-            }
-        )
-
-        try:
-            with _urlopen(req, timeout=120) as resp:
-                result = json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            err_body = ""
-            try:
-                err_body = e.read().decode()[:200]
-            except Exception:
-                pass
-            print(f"    [11LABS] HTTP {e.code}: {e.reason} — {err_body}")
-            return empty
-        except Exception as e:
-            print(f"    [11LABS] Error: {e}")
-            return empty
+    result = None
+    for attempt in range(len(_STT_WAITS) + 1):
+        with _still_waiting(f"ElevenLabs — {name}"):
+            result, retry, hint = _elevenlabs_request(
+                fields, name, audio_data, mime, api_key, timeout)
+        if result:
+            _STT_GAVE_UP = 0
+            break
+        if not retry:
+            break
+        if attempt == len(_STT_WAITS) or _STT_GAVE_UP >= 3:
+            _STT_GAVE_UP += 1
+            break
+        wait = max(_STT_WAITS[attempt], hint)
+        print(f"    [11LABS] {name}: trying again in {int(wait)}s "
+              f"(attempt {attempt + 2} of {len(_STT_WAITS) + 1})")
+        time.sleep(wait)
+    if not result:
+        return empty
 
     text = result.get("text", "")
     words = result.get("words", [])
@@ -1324,6 +1453,9 @@ def _call_anthropic_chat(prompt_text, api_key, model=None, cache=None):
 _MATCHER_PROVIDER = "gemini"
 _OPENAI_KEY    = None
 _ANTHROPIC_KEY = None
+# Set when the gateway gives a verdict that will never change (bad key, wrong
+# address, unknown model), so retries stop at once instead of wasting time.
+_MATCHER_FATAL = False
 
 
 def _sse_content(resp) -> str:
@@ -1374,7 +1506,7 @@ def _call_gemini_gateway(prompt_text, api_key, base_url, model, temperature=0.1)
     response_format is forced — not all gateways accept it; the prompt already
     asks for JSON and the callers strip ``` fences.
     """
-    global _GATEWAY_NO_EFFORT
+    global _GATEWAY_NO_EFFORT, _MATCHER_FATAL
     if not base_url:
         print("    [GATEWAY] backend=gateway but no gateway URL set "
               "(SYNC_GEMINI_BASE_URL) — aborting")
@@ -1468,6 +1600,7 @@ def _call_gemini_gateway(prompt_text, api_key, base_url, model, temperature=0.1)
                       "the reasoning_effort hint; retrying without it")
                 return _call_gemini_gateway(prompt_text, api_key, base_url,
                                             model, temperature)
+            _MATCHER_FATAL = e.code in (401, 403, 404, 405)
             hint = ""
             if e.code == 403 and "1010" in err:
                 hint = (" — Cloudflare is blocking this client's user-agent, not "
@@ -1484,7 +1617,7 @@ def _call_gemini(prompt_text, api_key, model="gemini-2.5-pro",
     """
     Dispatcher: routes the prompt to the configured matcher provider.
     The function name is kept for backwards compatibility with existing
-    callers (_call_gemini_sections / _gemini_batched_pairs).
+    callers (_call_gemini_sections).
 
     Provider routing:
       - "gemini"     -> Vertex AI (vertex_key.json) → REST fallback
@@ -1808,31 +1941,6 @@ def _call_gemini_sections(en_items, dub_items, dub_language, gemini_key,
         return None
 
     return clean_sections, unmatched_dub, unmatched_en
-
-
-def _pairs_to_sections(matches, dub_by_id, en_by_id):
-    """
-    Convert flat {dub, en} pair list (from batched fallback prompt) into
-    grouped sections {en: [ids], dub: [ids]} + unmatched_dub list.
-    Each EN id becomes one section containing all DUBs that map to it.
-    """
-    en_to_dubs = defaultdict(list)
-    unmatched_dub_ids = []
-    for pair in matches:
-        dub_id = pair.get("dub")
-        en_id  = pair.get("en")
-        if dub_id is None or dub_id not in dub_by_id:
-            continue
-        if en_id is None or en_id not in en_by_id:
-            unmatched_dub_ids.append(dub_id)
-        else:
-            en_to_dubs[en_id].append(dub_id)
-
-    sections = [
-        {"en": [en_id], "dub": dub_ids}
-        for en_id, dub_ids in en_to_dubs.items()
-    ]
-    return sections, unmatched_dub_ids
 
 
 # ─── Spring-based placer ──────────────────────────────────────
@@ -2217,6 +2325,7 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
         _print_step2_header()
         _t2 = time.time()
 
+    last_save = time.time()
     with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool:
         # EN first: the pool starts work in submit order, so EN clips tend
         # to finish first and STEP 1 closes as early as possible.
@@ -2228,6 +2337,11 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
             futures[pool.submit(_transcribe_one, iid, path, dub_language)] = "dub"
 
         for future in as_completed(futures):
+            # Save paid-for transcripts every minute: Cancel (or a crash)
+            # kills this process outright, so the save at the end never runs.
+            if cache is not None and time.time() - last_save > 60:
+                cache.flush(quiet=True)
+                last_save = time.time()
             side = futures[future]
             iid, result = future.result()
             item = (en_by_id if side == "en" else dub_by_id)[iid]
@@ -2334,14 +2448,15 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
     print(f"{'=' * 60}")
     _t3 = time.time()
 
-    # With Vertex AI we trust the model with one big call — gemini-2.5-pro
-    # easily handles thousands of clips in a single prompt. The batched
-    # fallback is only used if the single-call path fails outright.
-    SINGLE_CALL_LIMIT = 5000
+    # One call for normal videos. A 1-hour video is ~2,000 clips / ~200,000
+    # characters — more than a gateway will answer in one go — so big jobs
+    # are matched in parts (_gemini_in_parts). A failed single call goes the
+    # same way.
     sections      = None
     unmatched_dub_ids = []
+    n_clips = len(en_items) + len(dub_items)
 
-    if len(en_items) + len(dub_items) <= SINGLE_CALL_LIMIT:
+    if n_clips <= SINGLE_CALL_LIMIT:
         print(f"  Using sectioned single-call mode "
               f"(EN={len(en_items)} + DUB={len(dub_items)} ≤ {SINGLE_CALL_LIMIT})")
         sec_result = _call_gemini_sections(en_items, dub_items, dub_language,
@@ -2352,12 +2467,13 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
             print(f"  ✓ Sections: {len(sections)} | unmatched_dub: "
                   f"{len(unmatched_dub_ids)} | unmatched_en: {len(_unmatched_en)}")
         else:
-            print("  [WARN] Sectioned call failed — falling back to batched pairs")
+            print("  [WARN] Sectioned call failed — trying again in parts")
 
     if sections is None:
-        # ── Step 3b: Retry — batched flat-pair prompt (still Gemini) ──
-        sections, unmatched_dub_ids = _gemini_batched_pairs(
-            en_items, dub_items, dub_language, gemini_key, cache=cache)
+        # ── Step 3b: matched in parts (still Gemini, still by meaning) ──
+        sections, unmatched_dub_ids = _gemini_in_parts(
+            en_items, dub_items, dub_language, gemini_key,
+            script_text=script_text, cache=cache)
         if sections is None:
             # Gemini matching is the ONLY matching method. A failure here must
             # surface as a hard error — never silently produce results from a
@@ -2392,147 +2508,200 @@ def match_gemini(en_items, dub_items, dub_language, gemini_key, cache=None,
     )
 
 
-def _gemini_batched_pairs(en_items, dub_items, dub_language, gemini_key, cache=None):
-    """
-    Legacy batched flat-pair prompt — used as fallback when the sectioned
-    single-call path fails or when input is too large for one call.
-    Returns (sections, unmatched_dub_ids) or (None, None) on total failure.
-    """
-    BATCH_SIZE = 20   # EN clips per Gemini call
+# More clips than this (EN + DUB) → matched in parts. 575 clips in one call is
+# proven on the office gateway (18 s); four times that is not.
+SINGLE_CALL_LIMIT = int(_env_float("SYNC_SINGLE_CALL_LIMIT", 700))
+_PART_EN        = int(_env_float("SYNC_PART_EN", 200))  # EN clips per part
+_PART_MIN_EN    = 40         # a part that keeps failing is halved down to this
+_PART_HOLD_BACK = 8          # EN clips at a part's end, decided by the next one
+_PART_LOOK_BACK = 25         # DUB clips before the pointer offered again
+_PART_WAITS     = (3, 10, 20)   # seconds before trying a failed part again
 
-    def _build_prompt(en_batch, dub_batch):
-        en_lines = [
-            f"  EN[{i['id']}]: \"{i.get('transcript','')}\" "
-            f"(pos={i['position']:.2f}s)"
-            for i in en_batch
-        ]
-        dub_lines = [
-            f"  DUB[{i['id']}]: \"{i.get('transcript','')}\" "
-            f"(pos={i['position']:.2f}s)"
-            for i in dub_batch
-        ]
-        return (
-            f"Match each dubbed clip to the English clip it is a translation of, "
-            f"based on meaning not exact words.\n"
-            f"Rules: multiple dubs can share one EN clip; maintain chronological order; "
-            f"short clips with no text match by position.\n"
-            f"Return ONLY a JSON array, no markdown, no explanation. "
-            f"Each element: {{\"dub\":<id>,\"en\":<id>}} or {{\"dub\":<id>,\"en\":null}}.\n\n"
-            f"EN:\n{chr(10).join(en_lines)}\n\n"
-            f"DUB ({dub_language}):\n{chr(10).join(dub_lines)}\n\nJSON array:"
-        )
 
-    def _parse_gemini_response(raw):
-        if not raw:
+def _script_window(script_text, dubs_all, first, last):
+    """The piece of the dubbing script that belongs to these DUB clips, with
+    10% slack on both sides, cut at a space. Judged by share of the text."""
+    if not script_text:
+        return script_text
+    sizes = [len(d.get("transcript") or "") for d in dubs_all]
+    total = float(sum(sizes))
+    if not total:
+        return script_text
+    n  = len(script_text)
+    lo = int(n * max(0.0, sum(sizes[:first]) / total - 0.10))
+    hi = int(n * min(1.0, sum(sizes[:last + 1]) / total + 0.10))
+    while 0 < lo and not script_text[lo - 1].isspace():
+        lo -= 1
+    while hi < n and not script_text[hi].isspace():
+        hi += 1
+    return script_text[lo:hi]
+
+
+def _gemini_in_parts(en_items, dub_items, dub_language, gemini_key,
+                     script_text=None, cache=None):
+    """
+    Match a long video a few minutes at a time.
+    Returns (sections, unmatched_dub_ids) or (None, None) on failure.
+
+    Each part is the next ~200 EN clips plus the not-yet-matched DUB clips
+    that should cover them, with plenty to spare. DUB clips are taken in
+    recording order, not by their place on the timeline (they may sit
+    anywhere before a sync). If a part finds hardly anything, it is asked
+    again with EVERY DUB clip that is left, and whatever is still unmatched
+    at the end gets one last look together — so a dub recorded out of order
+    is still found.
+
+    A part that fails is retried, then halved; if it still fails the whole
+    match fails. Never partial results, never a guess. Answers are saved
+    part by part, so pressing Start again carries on where it stopped.
+    """
+    global _MATCHER_FATAL
+    _MATCHER_FATAL = False
+    ens  = sorted(en_items,  key=lambda e: e["position"])
+    dubs = sorted(dub_items, key=lambda d: d["position"])
+
+    def has_text(d):
+        return bool((d.get("transcript") or "").strip())
+
+    total_en = len(ens)
+    index_of = {d["id"]: i for i, d in enumerate(dubs)}
+    free     = {d["id"] for d in dubs if has_text(d)}   # still to be matched
+    sections = []
+    used_en  = set()
+    done     = 0          # EN clips decided so far
+    pointer  = 0          # roughly how far into the DUB clips we are
+    size     = max(_PART_MIN_EN, _PART_EN)
+    failures = 0
+    part_no  = 0
+
+    def ask(part_en, part_dub):
+        """One call. Returns clean sections (known ids, each used once)."""
+        first, last = index_of[part_dub[0]["id"]], index_of[part_dub[-1]["id"]]
+        answer = _call_gemini_sections(
+            part_en, part_dub, dub_language, gemini_key,
+            script_text=_script_window(script_text, dubs, first, last),
+            cache=cache)
+        if answer is None:
             return None
-        cleaned = raw.strip()
-        if cleaned.startswith("```"):
-            cleaned = re.sub(r"^```\w*\n?", "", cleaned)
-            cleaned = re.sub(r"\n?```$", "", cleaned)
-            cleaned = cleaned.strip()
-        try:
-            result = json.loads(cleaned)
-            if isinstance(result, list):
-                return result
-        except json.JSONDecodeError:
-            pass
-        # NOTE: no truncation "salvage" here. The old code chopped a truncated
-        # reply at the last '}' and treated the surviving prefix as the full
-        # answer — every clip after the cut silently became "unmatched" with
-        # exit code 0. A truncated reply is a FAILED reply: return None so the
-        # caller purges the cached response and aborts loudly.
-        if cleaned.rfind("}") > 0:
-            print("  [ERROR] Response is not a valid JSON array "
-                  "(likely truncated) — treating as a failed call")
-        return None
+        en_ok, dub_ok = {e["id"] for e in part_en}, {d["id"] for d in part_dub}
+        clean = []
+        for sec in answer[0]:
+            e = [i for i in dict.fromkeys(sec["en"])  if i in en_ok]
+            d = [i for i in dict.fromkeys(sec["dub"]) if i in dub_ok]
+            en_ok.difference_update(e)
+            dub_ok.difference_update(d)
+            if e and d:
+                clean.append({"en": e, "dub": d})
+        if cache is not None:
+            cache.flush(quiet=True)
+        return clean
 
-    # Split EN clips into batches. Send ALL unmatched DUBs to every batch —
-    # never filter by position. The dubbing artist may record clips at any
-    # position on the DUB track, so positional filtering causes cross-batch
-    # misses (a DUB placed at t=45s can still translate EN at t=25s).
-    # already_sent prevents a DUB clip from being re-sent once Gemini has
-    # already matched it, keeping later batches focused on unmatched clips only.
-    all_matches  = []
-    already_sent = set()
-    n_batches    = (len(en_items) + BATCH_SIZE - 1) // BATCH_SIZE
+    print(f"  Long video: matching {total_en} EN + {len(dubs)} DUB clips in parts")
 
-    for b in range(n_batches):
-        en_batch  = en_items[b * BATCH_SIZE : (b + 1) * BATCH_SIZE]
-        dub_batch = [d for d in dub_items if d["id"] not in already_sent]
+    while done < total_en and free:
+        part_en = ens[done:done + size]
+        # The last clips must not be left as a tiny part of their own.
+        if total_en - (done + len(part_en)) < size // 4:
+            part_en = ens[done:]
+        final = done + len(part_en) >= total_en
 
-        if not dub_batch:
-            print(f"  Batch {b+1}/{n_batches}: {len(en_batch)} EN, 0 DUB — skip")
+        left = [d for d in dubs[max(0, pointer - _PART_LOOK_BACK):]
+                if d["id"] in free]
+        if not final:
+            # This part's share of the speech still to come, half as much
+            # again, plus a fixed margin.
+            en_left = sum(e["duration"] for e in ens[done:]) or 1.0
+            ahead   = sum(d["duration"] for d in left)
+            budget  = ahead * 1.5 * sum(e["duration"] for e in part_en) / en_left
+            n, spoken = 0, 0.0
+            while n < len(left) and spoken < budget:
+                spoken += left[n]["duration"]
+                n += 1
+            left = left[:n + _PART_LOOK_BACK + 15]
+        everything = [d for d in dubs if d["id"] in free]
+        if not left:
+            left = everything
+
+        part_no += 1
+        # The Lua progress bar reads "PART <done>/<total>" — keep the shape.
+        print(f"  PART {done}/{total_en} — part {part_no}: {len(part_en)} EN + "
+              f"{len(left)} DUB clips")
+        found = ask(part_en, left)
+        if (found is not None and len(left) < len(everything)
+                and sum(len(x["en"]) for x in found) < len(part_en) // 4):
+            print("  Few matches in this part — asking again with every "
+                  "DUB clip that is left")
+            wider = ask(part_en, everything)
+            if wider is None:
+                found = None
+            elif sum(len(x["en"]) for x in wider) > sum(len(x["en"]) for x in found):
+                found = wider
+
+        if found is None:
+            failures += 1
+            if _MATCHER_FATAL or failures > len(_PART_WAITS):
+                print(f"  [ERROR] Part {part_no} failed — aborting (matching "
+                      f"is all-or-nothing, no partial results)")
+                return None, None
+            if failures > 1 and size > _PART_MIN_EN:
+                size = max(_PART_MIN_EN, size // 2)
+            wait = _PART_WAITS[failures - 1]
+            print(f"  [WARN] Part {part_no} failed — trying again in {wait}s "
+                  f"with {min(size, total_en - done)} EN clips")
+            time.sleep(wait)
             continue
+        failures = 0
 
-        prompt = _build_prompt(en_batch, dub_batch)
-        print(f"  Batch {b+1}/{n_batches}: {len(en_batch)} EN + "
-              f"{len(dub_batch)} DUB  ({len(prompt)} chars)")
+        # A thought can run across the join, so the last few EN clips of a
+        # part are left for the next one, which sees what follows them.
+        advance = len(part_en)
+        if not final:
+            held = {e["id"] for e in part_en[-_PART_HOLD_BACK:]}
+            place = {e["id"]: i for i, e in enumerate(part_en)}
+            keep = [x for x in found if not held.intersection(x["en"])]
+            cut = [min(place[i] for i in x["en"])
+                   for x in found if held.intersection(x["en"])]
+            advance = min([len(part_en) - _PART_HOLD_BACK] + cut)
+            # A section that reaches back too far would stall the walk.
+            advance = max(advance, len(part_en) // 2)
+            keep = [x for x in keep
+                    if all(place[i] < advance for i in x["en"])]
+            found = keep
 
-        raw = _call_gemini(prompt, gemini_key, cache=cache)
-        batch_matches = _parse_gemini_response(raw)
+        hit = sorted(index_of[i] for x in found for i in x["dub"])
+        for x in found:
+            sections.append(x)
+            used_en.update(x["en"])
+            free.difference_update(x["dub"])
+        if hit:
+            # The 80% mark, not the furthest: one stray match far ahead must
+            # not drag the window past clips that still belong here.
+            pointer = max(pointer, hit[int(len(hit) * 0.8)])
+        done += advance
 
-        if batch_matches is None:
-            # All-or-nothing: a failed batch used to be skipped with a WARN,
-            # silently dumping every clip in it into "unmatched" while the
-            # run still exited 0. Purge the cached response (if any) and fail
-            # the whole matching call — the caller hard-errors, the user sees
-            # the real cause instead of a mysteriously half-synced timeline.
-            if raw:
-                _invalidate_matcher_cache(prompt, cache)
-            print(f"  [ERROR] Batch {b+1}/{n_batches} failed — aborting "
-                  "(Gemini matching is all-or-nothing, no partial results)")
-            return None, None
+    # One last look at the leftovers of all parts together.
+    spare_en  = [e for e in ens if e["id"] not in used_en and has_text(e)]
+    spare_dub = [d for d in dubs if d["id"] in free]
+    if (part_no > 1 and spare_en and len(spare_dub) > 3
+            and len(spare_en) + len(spare_dub) <= SINGLE_CALL_LIMIT):
+        print(f"  Last look at the leftovers: {len(spare_en)} EN + "
+              f"{len(spare_dub)} DUB clips")
+        extra = ask(spare_en, spare_dub)
+        if extra is None:
+            print("  [WARN] Last look failed — leftovers stay unmatched")
+        for x in extra or []:
+            sections.append(x)
+            free.difference_update(x["dub"])
 
-        # Deduplicate: keep only the first occurrence of each dub_id
-        # (Gemini occasionally returns the same dub_id twice)
-        seen_dubs = set()
-        deduped = []
-        for pair in batch_matches:
-            dub_id = pair.get("dub")
-            if dub_id not in seen_dubs:
-                seen_dubs.add(dub_id)
-                deduped.append(pair)
-        if len(deduped) < len(batch_matches):
-            print(f"  [DEDUP] Removed {len(batch_matches) - len(deduped)} duplicate dub_id(s)")
-        batch_matches = deduped
-
-        # Mark only MATCHED DUB IDs as sent — unmatched ones must remain
-        # available for later batches where their EN counterpart may appear.
-        for pair in batch_matches:
-            if pair.get("en") is not None:
-                already_sent.add(pair.get("dub"))
-
-        print(f"  Batch {b+1} got {len(batch_matches)} pairs")
-        all_matches.extend(batch_matches)
-
-    if not all_matches:
+    if not sections:
         return None, None
-
-    # Deduplicate cross-batch: a DUB that was null in Batch 1 and matched in
-    # Batch 2 appears twice in all_matches. Keep the matched entry.
-    best: dict = {}
-    for pair in all_matches:
-        dub_id = pair.get("dub")
-        if dub_id is None:
-            continue
-        existing = best.get(dub_id)
-        if existing is None or (existing.get("en") is None and pair.get("en") is not None):
-            best[dub_id] = pair
-    matches = list(best.values())
-
-    print(f"\n  Total pairs from Gemini: {len(matches)}")
-
-    en_by_id  = {e["id"]: e for e in en_items}
-    dub_by_id = {d["id"]: d for d in dub_items}
-    sections, unmatched_dub_ids = _pairs_to_sections(matches, dub_by_id, en_by_id)
-
-    # Any DUB the model never mentioned → unmatched
-    mentioned = {p.get("dub") for p in matches}
-    for d in dub_items:
-        if d["id"] not in mentioned and d["id"] not in unmatched_dub_ids:
-            unmatched_dub_ids.append(d["id"])
-
-    return sections, unmatched_dub_ids
+    start_of = {e["id"]: e["position"] for e in ens}
+    sections.sort(key=lambda x: min(start_of[i] for i in x["en"]))
+    matched = {i for x in sections for i in x["dub"]}
+    unmatched = [d["id"] for d in dub_items if d["id"] not in matched]
+    print(f"  PART {total_en}/{total_en} — ✓ Sections: {len(sections)} | "
+          f"unmatched_dub: {len(unmatched)}")
+    return sections, unmatched
 
 
 # ═══════════════════════════════════════════════════════════
@@ -2598,16 +2767,20 @@ class TranscriptCache:
                 del self._data[key]
                 self._dirty = True
 
-    def flush(self):
-        """Write accumulated cache entries to disk (call once at end)."""
+    def flush(self, quiet=False):
+        """Write accumulated cache entries to disk. Written to a side file and
+        swapped in, so being killed mid-write cannot destroy the old cache."""
         with self._lock:
             if not self._dirty:
                 return
             try:
-                with open(self.path, "w", encoding="utf-8") as f:
+                tmp = self.path.with_name(self.path.name + ".tmp")
+                with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(self._data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.path)
                 self._dirty = False
-                print(f"[CACHE] Saved {len(self._data)} entries")
+                if not quiet:
+                    print(f"[CACHE] Saved {len(self._data)} entries")
             except Exception as e:
                 print(f"[CACHE] Failed to save: {e}")
 
