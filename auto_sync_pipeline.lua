@@ -1,6 +1,6 @@
 -- @description Fast Syncs — AI dubbing sync for REAPER
 -- @author darpantimsina72
--- @version 0.15.22
+-- @version 0.15.23
 -- @about
 --   Transcribes your Dialogue VO and Dub tracks, asks Gemini which dubbed clip
 --   means the same thing as which English clip, and moves each dubbed clip to
@@ -726,6 +726,95 @@ local function get_items_sorted(track)
   return items
 end
 
+-- Partial sync (0.15.23): "all" = both whole tracks; "selected" = only the Dub
+-- clips selected in REAPER, against the English inside the time selection (the
+-- whole English when nothing is marked). Never saved: a forgotten choice must
+-- not quietly shrink the next run.
+local SYNC_SCOPE = "all"
+
+-- Cut both lists down to the chosen scope. Clips are numbered again, because
+-- Python's ids are 1..n over exactly what it was sent.
+-- Returns vo, dub, area ({a, b} or nil) — or nil, message.
+local function scope_items(vo, dub)
+  if SYNC_SCOPE ~= "selected" then return vo, dub, nil end
+  local picked = {}
+  for _, d in ipairs(dub) do
+    if reaper.IsMediaItemSelected(d.item) then
+      picked[#picked + 1] = { item = d.item, pos = d.pos, len = d.len,
+                              seq = #picked + 1 }
+    end
+  end
+  if #picked == 0 then
+    return nil, 'No clip is selected on track "' .. TRACK_DUB_NAME ..
+      '". Select the dub clips you want to sync, or choose "Everything".'
+  end
+  local a, b = reaper.GetSet_LoopTimeRange(false, false, 0, 0, false)
+  if not a or b - a < 0.5 then return vo, picked, nil end
+  local en = {}
+  for _, v in ipairs(vo) do
+    local from, to = v.pos, v.pos + v.len
+    if v.len >= 20 then
+      -- One long clip: send only the marked stretch (plus half a second, so
+      -- a word on the edge is not cut). The clip in REAPER is not touched.
+      from = math.max(from, a - 0.5)
+      to   = math.min(to, b + 0.5)
+    elseif (from + to) / 2 < a or (from + to) / 2 > b then
+      to = from
+    end
+    if to - from > 0.05 then
+      en[#en + 1] = { item = v.item, pos = from, len = to - from,
+                      skip = from - v.pos, seq = #en + 1 }
+    end
+  end
+  if #en == 0 then
+    return nil, 'There is no English on track "' .. TRACK_VO_NAME ..
+      '" inside the marked time. Mark the part these dub clips belong to.'
+  end
+  return en, picked, { a, b }
+end
+
+-- How many of the clips just synced sit on top of Dub clips that were not
+-- part of this run (a partial sync never moves those).
+local function count_overlaps(dub_items)
+  local mine, track = {}, nil
+  for _, d in ipairs(dub_items) do mine[d.item] = true end
+  track = find_track_by_name(TRACK_DUB_NAME)
+  if not track then return 0 end
+  local all, n = get_items_sorted(track), 0
+  for _, x in ipairs(all) do
+    if mine[x.item] then
+      for _, y in ipairs(all) do
+        if not mine[y.item] and x.pos < y.pos + y.len - 0.02
+           and y.pos < x.pos + x.len - 0.02 then
+          n = n + 1
+          break
+        end
+      end
+    end
+  end
+  return n
+end
+
+-- "12 Dub clips (3:05) · English 40:00 – 43:00" for the setup screen.
+-- Counted twice a second, not on every frame.
+local _scope_text, _scope_at = "", 0
+local function scope_summary()
+  local now = reaper.time_precise()
+  if now - _scope_at < 0.5 then return _scope_text end
+  _scope_at = now
+  local function mmss(t) return string.format("%d:%02d", t // 60, math.floor(t % 60)) end
+  local tv, td = find_track_by_name(TRACK_VO_NAME), find_track_by_name(TRACK_DUB_NAME)
+  if not tv or not td then _scope_text = "" return _scope_text end
+  local en, dub, area = scope_items(get_items_sorted(tv), get_items_sorted(td))
+  if not en then _scope_text = dub return _scope_text end
+  local secs = 0
+  for _, d in ipairs(dub) do secs = secs + d.len end
+  _scope_text = string.format("%d Dub clips (%s)  ·  English: %s", #dub, mmss(secs),
+    area and (mmss(area[1]) .. " – " .. mmss(area[2]))
+    or "all of it. Mark the matching part on the timeline to save time and credits.")
+  return _scope_text
+end
+
 local function get_script_dir()
   local info = debug.getinfo(1, "S")
   local src  = info.source:match("@(.+)") or ""
@@ -1043,7 +1132,7 @@ local function write_config(en_items, dub_items, results_path)
     lines[#lines+1] = "    " ..
       build_item_json(v.seq, v.pos, v.len,
                       get_source_path(v.item),
-                      get_take_offset(v.item)) .. comma
+                      get_take_offset(v.item) + (v.skip or 0)) .. comma
   end
   lines[#lines+1] = '  ],'
 
@@ -1376,6 +1465,21 @@ local function ui_phase_setup(ctx, on_start, on_cancel)
     reaper.ImGui_SetNextItemWidth(ctx, 120)
     _, DUB_LANGUAGE = _ui_combo(ctx, '##dublang', DUB_LANGUAGE,
         { 'hi','ne','ta','te','bn','mr','gu','kn','ml','pa' })
+    -- Partial sync (0.15.23)
+    reaper.ImGui_Text(ctx, 'Sync')
+    reaper.ImGui_SameLine(ctx, 104)
+    if reaper.ImGui_RadioButton(ctx, 'Everything', SYNC_SCOPE ~= "selected") then
+      SYNC_SCOPE = "all"
+    end
+    reaper.ImGui_SameLine(ctx)
+    if reaper.ImGui_RadioButton(ctx, 'Only selected Dub clips', SYNC_SCOPE == "selected") then
+      SYNC_SCOPE, _scope_at = "selected", 0
+    end
+    if SYNC_SCOPE == "selected" then
+      reaper.ImGui_PushStyleColor(ctx, reaper.ImGui_Col_Text(), 0x8899AAFF)
+      reaper.ImGui_TextWrapped(ctx, scope_summary())
+      reaper.ImGui_PopStyleColor(ctx)
+    end
     -- Both AI steps are locked by design:
     --   Transcription (audio → text) = ElevenLabs, always.
     --   Matching (align dub to English) = Gemini semantic, fails hard (no
@@ -1967,6 +2071,13 @@ local function on_python_done(success)
       'Unmatched items are on "%s" track.',
       elapsed, moved, unmatched, TRACK_UNSYNC)
   end
+  local over = count_overlaps(_poll_dub_items)
+  if over > 0 then
+    local note = string.format("%d synced clip(s) sit on top of Dub clips " ..
+      "that were not part of this sync. Check those spots.", over)
+    log("  [WARN] " .. note)
+    msg = msg .. "\n\n" .. note
+  end
 
   _ui_result = msg
   _ui_phase  = "success"
@@ -2178,11 +2289,23 @@ local function start_sync_run()
     return false
   end
 
+  -- Partial sync: keep only the selected Dub clips / marked English.
+  local en_scope, dub_scope, area = scope_items(vo_items, dub_items)
+  if not en_scope then
+    ui_set_banner("error", dub_scope)
+    return false
+  end
+  vo_items, dub_items = en_scope, dub_scope
+
   log("\n" .. string.rep("=", 60))
   log("  AUTO SYNC PIPELINE v1.1")
   log(string.rep("=", 60))
   log(string.format("  VO items  : %d", #vo_items))
   log(string.format("  Dub items : %d", #dub_items))
+  if SYNC_SCOPE == "selected" then
+    log("  Scope     : selected Dub clips only" .. (area and
+      string.format(", English %.1fs – %.1fs", area[1], area[2]) or ""))
+  end
   log(string.format("  Language  : %s", DUB_LANGUAGE))
   log(string.format("  ASR       : %s", ASR_PROVIDER))
   log(string.format("  Matcher   : Gemini (%s, model: %s)", GEMINI_BACKEND, GEMINI_MODEL))
