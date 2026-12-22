@@ -217,7 +217,13 @@ class ShortDub(unittest.TestCase):
                 self.assertGreater(r["new_position"], 2300)
 
     def test_two_small_requests_when_the_part_is_found(self):
-        r, _ = self.run_match(json.dumps({"ranges": [[self.first, self.last]]}))
+        for e in self.en:                     # English already cut and heard
+            e["duration"] = min(e["duration"], 4.9)
+        keep, m._NEAR_MIN_EN = m._NEAR_MIN_EN, 1e9
+        try:
+            r, _ = self.run_match(json.dumps({"ranges": [[self.first, self.last]]}))
+        finally:
+            m._NEAR_MIN_EN = keep
         self.assert_placed(r, located=True)
         self.assertEqual((self.locates, len(self.fake.sizes)), (1, 1))
 
@@ -238,6 +244,151 @@ class ShortDub(unittest.TestCase):
         self.assertIsNone(r)
         (secs, _), _ = quiet(m._gemini_in_parts, en, dub, "hi", "k")
         self.assertIsNone(secs)
+
+
+class AutoEnglish(unittest.TestCase):
+    """The English a short dub needs is picked by itself (0.15.24)."""
+
+    def setUp(self):
+        self.keep = m._call_gemini, m._PART_WAITS, m.get_audio_for_item, m.transcribe
+        m._PART_WAITS = (0, 0, 0)
+        m._PROBLEMS.clear()
+        m._PROBLEM_SEEN.clear()
+        self.en, self.whole = hour_job()
+        # One uncut English clip: every sentence spread over word timings.
+        self.words = []
+        for e in self.en:
+            ws = e["transcript"].split()
+            step = e["duration"] / len(ws)
+            for i, w in enumerate(ws):
+                self.words.append({"text": w + ("." if i == len(ws) - 1 else ""),
+                                   "start": e["position"] + i * step,
+                                   "end": e["position"] + (i + 1) * step})
+        self.end = self.en[-1]["position"] + self.en[-1]["duration"]
+
+    def tearDown(self):
+        (m._call_gemini, m._PART_WAITS, m.get_audio_for_item,
+         m.transcribe) = self.keep
+
+    def run_match(self, begin, length, dub_at, cut=False, dead=False):
+        inside = {e["id"] for e in self.en
+                  if begin <= e["position"] < begin + length}
+        dub = number([dict(d) for d in self.whole
+                      if int(d["transcript"].split()[0][1:]) in inside])
+        for d in dub:
+            d["position"] += dub_at
+        self.dub, self.heard, self.calls = dub, [], 0
+        base = FakeGemini()
+
+        def gemini(prompt, *a, **k):
+            self.calls += 1
+            if dead:
+                return None
+            if '"ranges"' not in prompt:
+                # Uncut English: a piece may hold w-words anywhere.
+                return base(prompt)
+            en, lines = prompt.split("=== DUBBED LINES")
+            want = set(re.findall(r'"m(\d+)', lines))
+            got = [int(i) for i, w in re.findall(r'EN\[(\d+)\]: "w(\d+)', en)
+                   if w in want]
+            return json.dumps({"ranges": [[min(got), max(got)]] if got else []})
+        m._call_gemini = gemini
+        m.get_audio_for_item = lambda i, w, o, d, side=None: (side, i, o, d)
+
+        def hear(p, need_words=False, **k):
+            side, i, off, dur = p
+            if side == "dub":
+                return {"text": dub[i - 1]["transcript"], "speech_start": 0.0}
+            self.heard.append((off, dur))
+            ws = [dict(w, start=w["start"] - off, end=w["end"] - off)
+                  for w in self.words if off <= w["start"] < off + dur]
+            return {"text": " ".join(w["text"] for w in ws),
+                    "speech_start": 0.0, "words": ws}
+        m.transcribe = hear
+        if cut:
+            en = [dict(e, wav_path="e", take_offset=e["position"]) for e in self.en]
+        else:
+            en = [{"id": 1, "wav_path": "e", "position": 0.0,
+                   "duration": self.end, "take_offset": 0.0}]
+        r, log = quiet(m.match_gemini, en,
+                       [dict(d, wav_path="d") for d in dub], "hi", "k")
+        self.log = log
+        return r
+
+    def assert_placed(self, r):
+        pos = {e["id"]: e["position"] for e in self.en}
+        word = {d["id"]: int(d["transcript"].split()[0][1:]) for d in self.dub}
+        good = [x for x in r if x["status"] == "matched"]
+        self.assertGreater(len(good), len(r) * 0.6)
+        for x in good:
+            self.assertLess(abs(x["new_position"] - pos[word[x["dub_id"]]]), 6)
+
+    def minutes(self):
+        return sum(d for _, d in self.heard) / 60
+
+    def test_dub_under_its_english_pays_for_that_part_only(self):
+        for cut in (False, True):
+            r = self.run_match(2400, 180, dub_at=2400, cut=cut)
+            self.assert_placed(r)
+            self.assertLess(self.minutes(), 11)
+            self.assertEqual(self.calls, 2)
+            self.assertNotIn("SEARCHED_ALL", str(m._PROBLEMS))
+
+    def test_dub_some_minutes_off_widens_once(self):
+        r = self.run_match(2400, 180, dub_at=1900)
+        self.assert_placed(r)
+        self.assertLess(self.minutes(), 42)
+        self.assertNotIn("SEARCHED_ALL", str(m._PROBLEMS))
+
+    def test_dub_far_away_is_still_found_and_says_so(self):
+        for at in (0, 5000):
+            r = self.run_match(2400, 180, dub_at=at)
+            self.assert_placed(r)
+            self.assertLess(self.minutes(), self.end / 60 + 2)  # never twice
+        self.assertIn("SEARCHED_ALL", str(m._PROBLEMS))
+
+    def test_dub_reaching_past_the_first_part_is_not_cut_off(self):
+        r = self.run_match(2400, 300, dub_at=2150)
+        self.assert_placed(r)
+        self.assertGreater(sum(x["status"] == "matched" for x in r) / len(r), .6)
+
+    def test_dead_ai_server_does_not_buy_more_english(self):
+        with self.assertRaises(SystemExit):
+            self.run_match(2400, 180, dub_at=2400, dead=True)
+        self.assertLess(self.minutes(), 11)
+
+    def test_full_dub_is_untouched(self):
+        self.assertEqual(m._english_stages(
+            [{"id": 1, "duration": 3600.0, "position": 0.0}],
+            [{"id": 1, "duration": 3000.0, "position": 0.0}]), ([], []))
+
+    def test_progress_lines_never_overcount_english(self):
+        self.run_match(2400, 180, dub_at=2400)
+        head = self.log.split("STEP 2")[0]
+        self.assertIsNone(re.search(r'\[\s*\d+\]\s+"', head))
+        self.assertEqual(self.log.count("STEP 1"), 1)
+
+    def test_blocks_join_without_losing_or_repeating_a_word(self):
+        clip = {"id": 7, "position": 50.0, "duration": 600.0,
+                "take_offset": 95.0, "wav_path": "e"}
+        words = [{"text": f"t{i}", "start": 95 + i * 0.5, "end": 95.4 + i * 0.5}
+                 for i in range(1200)]
+        units = m._english_units([clip])
+        self.assertEqual(len(units), 6)
+        for u in units:
+            o = u["take_offset"]
+            u["words"] = [dict(w, start=w["start"] - o, end=w["end"] - o)
+                          for w in words if o <= w["start"] < o + u["duration"]]
+        one, = m._join_blocks(units)
+        self.assertEqual([w["text"] for w in one["words"]],
+                         [w["text"] for w in words])
+        self.assertAlmostEqual(one["position"], 50.0)
+        self.assertAlmostEqual(one["duration"], 600.0)
+        for w, true in zip(one["words"], words):
+            self.assertAlmostEqual(w["start"], true["start"] - 95, places=3)
+        # A later run on another trim lands on the same middle blocks.
+        other = m._english_units([dict(clip, take_offset=110.0, position=9.0)])
+        self.assertEqual(units[2]["take_offset"], other[2]["take_offset"])
 
 
 class Upload(unittest.TestCase):
